@@ -1,0 +1,58 @@
+{
+  "name": "svn-changes",
+  "version": "1.0.0",
+  "description": "会话变更：回放当前会话的 AI 逐次改动 + 工作副本 SVN 视角 + Everything 文件查看（OpenChamber 扩展）",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/laughingCavin/openchamber-svn-changes.git"
+  },
+  "private": true,
+  "type": "module",
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.8.1"
+    },
+    "id": "svn-changes",
+    "name": "会话变更",
+    "icon": "file-list-2",
+    "contributes": {
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host",
+        "permissions": {
+          "exec": [
+            "svn",
+            "rundll32",
+            "open",
+            "xdg-open",
+            "es",
+            "es.exe"
+          ]
+        }
+      },
+      "panel": {
+        "entry": "panel/index.html"
+      },
+      "opencodePlugin": "plugin",
+      "actions": [
+        {
+          "id": "svn-diff-file",
+          "label": "会话变更：看此文件 SVN 差异",
+          "where": "file"
+        },
+        {
+          "id": "svn-open-diff",
+          "label": "在会话变更中打开此差异",
+          "where": "diff"
+        }
+      ]
+    }
+  },
+  "dependencies": {
+    "@openchamber/sdk": "2.8.1",
+    "highlight.js": "^11.12.0",
+    "markdown-it": "^15.0.3"
+  }
+}

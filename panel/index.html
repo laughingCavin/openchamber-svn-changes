@@ -1,0 +1,249 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      /* Theme tokens: applyHostReady writes the native --oc-* set (opaque
+         surfaces, border, syntax colors); currentColor mixes are fallbacks. */
+      :root {
+        --svc-fg: var(--oc-fg, currentColor);
+        --svc-accent: var(--oc-primary, var(--primary-text, currentColor));
+        --svc-surface: var(--oc-bg, color-mix(in srgb, currentColor 3%, transparent));
+        --svc-raised: var(--oc-elevated, color-mix(in srgb, currentColor 5.5%, transparent));
+        --svc-line: var(--oc-border, color-mix(in srgb, currentColor 14%, transparent));
+        --svc-line-soft: color-mix(in srgb, var(--svc-line) 60%, transparent);
+        --svc-mut: var(--oc-muted, color-mix(in srgb, currentColor 58%, transparent));
+        --svc-tert: color-mix(in srgb, var(--svc-fg) 45%, transparent);
+        --svc-hover: var(--oc-hover, color-mix(in srgb, currentColor 5.5%, transparent));
+        --svc-bg-1: var(--svc-surface);
+        --svc-bg-2: var(--svc-raised);
+        --svc-bg-3: color-mix(in srgb, var(--svc-fg) 9%, transparent);
+        --svc-add: var(--success-text, var(--oc-success, #1a7f37));
+        --svc-del: var(--error-text, var(--oc-error, #cf222e));
+        --svc-warn: var(--warning-text, var(--oc-warning, #9a6700));
+        --svc-info: var(--info-text, var(--oc-info, #0969da));
+        /* tints are mixed INTO the opaque raised surface so sticky cells never show text through */
+        --svc-add-bg: color-mix(in srgb, var(--svc-add) 12%, var(--svc-raised));
+        --svc-del-bg: color-mix(in srgb, var(--svc-del) 12%, var(--svc-raised));
+        --svc-warn-bg: color-mix(in srgb, var(--svc-warn) 13%, var(--svc-raised));
+        --svc-info-bg: color-mix(in srgb, var(--svc-info) 13%, var(--svc-raised));
+        --svc-mono: var(--oc-mono, Consolas, Menlo, "Microsoft YaHei", monospace);
+        --svc-r: var(--oc-radius, 10px);
+      }
+      html, body { margin: 0; padding: 0; height: 100%; font-family: var(--oc-font, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif); }
+      #root { height: 100%; box-sizing: border-box; display: flex; flex-direction: column; }
+      #root ::-webkit-scrollbar { width: 8px; height: 8px; }
+      #root ::-webkit-scrollbar-thumb { background: color-mix(in srgb, currentColor 28%, transparent); border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
+      #root ::-webkit-scrollbar-track { background: transparent; }
+      #root ::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, currentColor 45%, transparent); border: 2px solid transparent; background-clip: padding-box; }
+
+      /* page */
+      .svc-page { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 2px 0 0; }
+      .svc-topbar { flex: none; display: flex; align-items: center; gap: 10px; padding: 0 2px 10px; margin-bottom: 12px; border-bottom: 1px solid var(--svc-line); flex-wrap: wrap; }
+      .svc-topbar .svc-subtitle { flex: 1; min-width: 0; font-size: 12px; color: var(--svc-mut); font-family: var(--svc-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .svc-tags { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; flex: none; margin-bottom: 10px; }
+      .svc-chip { font: inherit; border: 1px solid var(--svc-line); background: transparent; color: var(--svc-mut); border-radius: 999px; padding: 4px 10px; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+      .svc-chip:hover { color: inherit; border-color: color-mix(in srgb, currentColor 30%, transparent); }
+      .svc-chip.svc-on { color: inherit; border-color: var(--svc-accent); background: var(--svc-bg-2); font-weight: 600; }
+      .svc-chip .svc-x { opacity: .55; cursor: pointer; padding: 0 2px; } .svc-chip .svc-x:hover { opacity: 1; color: var(--svc-del); }
+
+      /* controls */
+      .svc-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+      .svc-btn { box-sizing: border-box; border: 1px solid var(--svc-line); background: transparent; color: inherit; border-radius: 7px; padding: 5px 11px; font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; transition: background .15s, border-color .15s; line-height: 1.3; }
+      .svc-btn:hover:not(:disabled) { background: var(--svc-bg-2); border-color: color-mix(in srgb, currentColor 26%, transparent); }
+      .svc-btn:disabled { opacity: .4; cursor: default; }
+      .svc-btn.svc-on { background: var(--svc-bg-3); border-color: var(--svc-accent); }
+      .svc-header { flex: none; display: flex; align-items: center; gap: 10px; padding: 0 2px 8px; }
+      .svc-header-tabs { display: flex; min-width: 0; }
+      .svc-header-info { flex: none; display: inline-flex; align-items: center; color: var(--svc-mut); opacity: .65; cursor: help; }
+      .svc-header-info:hover { opacity: 1; color: var(--svc-accent); }
+      .svc-header-dir { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--svc-mut); background: var(--svc-bg-2); border: 1px solid var(--svc-line-soft); border-radius: 999px; padding: 3px 10px; max-width: 46%; display: inline-flex; align-items: center; gap: 7px; }
+      .svc-header-dir-label { flex: none; font-size: 10.5px; font-weight: 650; letter-spacing: .5px; color: var(--svc-tert); }
+      .svc-header-dir-val { font-family: var(--svc-mono); overflow: hidden; text-overflow: ellipsis; }
+      .svc-openbtn { padding: 2px 7px; line-height: 1; display: inline-flex; align-items: center; flex: none; }
+      .svc-openbtn:hover { color: var(--svc-accent); }
+      /* markdown 变更预览 */
+      .svc-md-block { border: 1px solid var(--svc-line); border-radius: 8px; padding: 4px 16px 8px; }
+      .svc-md-multi .svc-md-block + .svc-md-block { margin-top: 10px; }
+      .svc-md-sep { margin: 6px 0 2px; font-size: 10.5px; color: var(--svc-tert); letter-spacing: .4px; user-select: none; }
+      .svc-md-p { margin: 8px 0; line-height: 1.7; }
+      .svc-md h1, .svc-md h2, .svc-md h3, .svc-md h4, .svc-md h5, .svc-md h6 { margin: 12px 0 6px; line-height: 1.4; font-weight: 650; }
+      .svc-md h1 { font-size: 1.3em; } .svc-md h2 { font-size: 1.2em; } .svc-md h3 { font-size: 1.1em; }
+      .svc-md h4, .svc-md h5, .svc-md h6 { font-size: 1em; }
+      .svc-md-hr { border: none; border-top: 1px solid var(--svc-line); margin: 12px 0; }
+      .svc-md-quote { border-left: 3px solid var(--svc-line); margin: 8px 0; padding: 2px 12px; color: var(--svc-mut); }
+      .svc-md-list { margin: 8px 0; padding-left: 22px; }
+      .svc-md-li { margin: 3px 0; line-height: 1.65; }
+      .svc-md-inline-code { font-family: var(--svc-mono); font-size: .95em; background: var(--svc-bg-2); border-radius: 4px; padding: 1px 5px; }
+      .svc-md-pre { background: var(--svc-bg-2); border: 1px solid var(--svc-line); border-radius: 6px; padding: 8px 10px; overflow-x: auto; margin: 8px 0; }
+      .svc-md-pre-code { font-family: var(--svc-mono); font-size: 12px; }
+      .svc-md-a { color: var(--svc-accent); text-decoration: underline; cursor: default; }
+      .svc-md-tablewrap { overflow-x: auto; margin: 8px 0; }
+      /* markdown-it 渲染的原生标签样式（与上面 svc-md-* 类版同观感） */
+      .svc-md p { margin: 8px 0; line-height: 1.7; }
+      .svc-md ul, .svc-md ol { margin: 8px 0; padding-left: 22px; }
+      .svc-md li { margin: 3px 0; line-height: 1.65; }
+      .svc-md blockquote { border-left: 3px solid var(--svc-line); margin: 8px 0; padding: 2px 12px; color: var(--svc-mut); }
+      .svc-md hr { border: none; border-top: 1px solid var(--svc-line); margin: 12px 0; }
+      .svc-md a { color: var(--svc-accent); text-decoration: underline; cursor: default; }
+      .svc-md code { font-family: var(--svc-mono); font-size: .95em; background: var(--svc-bg-2); border-radius: 4px; padding: 1px 5px; }
+      .svc-md pre { background: var(--svc-bg-2); border: 1px solid var(--svc-line); border-radius: 6px; padding: 8px 10px; overflow-x: auto; margin: 8px 0; }
+      .svc-md pre code { background: transparent; border: none; padding: 0; border-radius: 0; font-size: 12px; }
+      .svc-md table { border-collapse: collapse; font-size: 12px; margin: 8px 0; }
+      .svc-md th, .svc-md td { border: 1px solid var(--svc-line); padding: 4px 10px; text-align: left; vertical-align: top; }
+      .svc-md th { background: var(--svc-bg-2); font-weight: 600; white-space: nowrap; }
+      .svc-md img { max-width: 100%; }
+      /* highlight.js token → 主题语法色（沿用 oc-syntax 令牌，兜底取既有 tok-* 同源色） */
+      .hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-section, .hljs-doctag, .hljs-type, .hljs-name { color: var(--oc-syntax-keyword, color-mix(in srgb, var(--svc-info) 75%, var(--svc-accent))); font-weight: 500; }
+      .hljs-string, .hljs-template-string, .hljs-subst, .hljs-regexp, .hljs-addition, .hljs-meta .hljs-string { color: var(--oc-syntax-string, var(--svc-warn)); }
+      .hljs-number, .hljs-symbol, .hljs-bullet, .hljs-attr, .hljs-attribute, .hljs-variable, .hljs-template-variable, .hljs-selector-attr, .hljs-selector-pseudo { color: var(--oc-syntax-number, var(--svc-info)); }
+      .hljs-comment, .hljs-quote, .hljs-deletion { color: var(--oc-syntax-comment, var(--svc-tert)); font-style: italic; }
+      .hljs-title, .hljs-title.function_, .hljs-title.class_, .hljs-built_in, .hljs-class { color: var(--svc-accent); }
+      .hljs-emphasis { font-style: italic; } .hljs-strong { font-weight: 700; }
+      .hljs-meta { color: var(--svc-mut); }
+      .svc-md-table { border-collapse: collapse; font-size: 12px; }
+      .svc-md-th, .svc-md-td { border: 1px solid var(--svc-line); padding: 4px 10px; text-align: left; vertical-align: top; }
+      .svc-md-th { background: var(--svc-bg-2); font-weight: 600; white-space: nowrap; }
+      .svc-seg { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--svc-line); border-radius: 8px; background: var(--svc-bg-2); }
+      .svc-seg .svc-btn { border: none; background: transparent; padding: 3px 10px; color: var(--svc-mut); border-radius: 6px; }
+      .svc-seg .svc-btn:hover:not(:disabled) { background: transparent; color: inherit; }
+      .svc-seg .svc-btn.svc-on { background: transparent; color: inherit; font-weight: 600; box-shadow: inset 0 0 0 1px var(--svc-accent); }
+
+      /* body: left card | splitter | right card */
+      .svc-body { flex: 1; min-height: 0; display: flex; }
+      .svc-left { flex: none; min-width: 220px; }
+      /* 「AI 每次改动」上下分栏变体：左列表在上（高度内联），详情占满剩余高度 */
+      .svc-body.svc-body-vert { flex-direction: column; }
+      .svc-body.svc-body-vert .svc-left { width: auto; min-width: 0; flex: none; }
+      .svc-body.svc-body-vert .svc-right { min-height: 0; }
+      /* 横向分隔条（上下分栏用）：竖直拖动；14px 热区 + 常显握把线，双击复位 */
+      .svc-splitter-h { width: auto; height: 14px; margin: 2px 0; cursor: row-resize; }
+      .svc-splitter-h::after { left: calc(50% - 20px); top: 6px; width: 40px; height: 2px; }
+      .svc-splitter-h:hover, .svc-resizing-vert .svc-splitter-h { background: color-mix(in srgb, currentColor 7%, transparent); }
+      .svc-splitter-h:hover::after, .svc-resizing-vert .svc-splitter-h::after { background: var(--svc-accent); }
+      .svc-resizing-vert, .svc-resizing-vert * { cursor: row-resize !important; user-select: none !important; }
+      .svc-panel { border: 1px solid var(--svc-line); border-radius: var(--svc-r); overflow: hidden; display: flex; flex-direction: column; min-height: 0; box-sizing: border-box; }
+      .svc-panel-head { flex: none; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--svc-line); flex-wrap: wrap; }
+      .svc-panel-head.svc-col { flex-direction: column; align-items: stretch; gap: 4px; }
+      .svc-panel-body { flex: 1; min-height: 0; overflow: auto; padding: 8px; }
+      .svc-panel-body.svc-flush { padding: 0; }
+      .svc-panel-body.svc-fit { display: flex; flex-direction: column; overflow: hidden; }
+      .svc-splitter { flex: none; width: 9px; margin: 0 1px; cursor: col-resize; border-radius: 5px; position: relative; }
+      .svc-splitter::after { content: ""; position: absolute; left: 4px; top: 46%; height: 34px; width: 1px; background: var(--svc-line); }
+      .svc-splitter:hover, .svc-resizing .svc-splitter { background: color-mix(in srgb, currentColor 7%, transparent); }
+      .svc-splitter:hover::after, .svc-resizing .svc-splitter::after { background: var(--svc-accent); }
+      .svc-resizing, .svc-resizing * { cursor: col-resize !important; user-select: none !important; }
+      .svc-right { flex: 1; min-width: 0; }
+
+      /* search box with leading icon */
+      .svc-search-wrap { display: flex; align-items: center; gap: 8px; border: 1px solid var(--svc-line); border-radius: 8px; padding: 6px 10px; flex: 1; min-width: 0; box-sizing: border-box; }
+      .svc-search-wrap:focus-within { border-color: var(--svc-accent); }
+      .svc-search-wrap svg { flex: none; opacity: .55; }
+      .svc-search-wrap input { border: none; outline: none; background: transparent; color: inherit; font: inherit; font-size: 12px; flex: 1; min-width: 0; padding: 0; }
+      .svc-search-wrap input::placeholder { color: var(--svc-mut); }
+
+      /* list */
+      .svc-dayhead { display: flex; align-items: center; gap: 8px; margin: 8px 4px 2px; font-size: 10.5px; font-weight: 650; letter-spacing: .8px; color: var(--svc-tert); user-select: none; }
+      .svc-dayhead:first-child { margin-top: 0; }
+      .svc-dayhead::after { content: ""; flex: 1; height: 1px; background: var(--svc-line-soft); }
+      .svc-card { position: relative; box-sizing: border-box; width: 100%; text-align: left; font: inherit; border: 1px solid transparent; background: transparent; color: inherit; border-radius: 8px; padding: 7px 9px; cursor: pointer; display: flex; flex-direction: column; gap: 3px; transition: background .13s, border-color .13s; }
+      .svc-card:hover { background: var(--svc-bg-2); }
+      .svc-card.svc-on, .svc-card.svc-on:hover { background: var(--svc-bg-2); border-color: var(--svc-accent); }
+      .svc-card.svc-on::before, .svc-frow.svc-on::before { content: ""; position: absolute; left: -1px; top: 22%; bottom: 22%; width: 3px; border-radius: 3px; background: var(--svc-accent); }
+      .svc-card-meta { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--svc-mut); min-width: 0; }
+      .svc-card-path { font-size: 12.5px; color: inherit; font-weight: 500; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--svc-mono); }
+      .svc-dir { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--svc-tert); font-size: 11px; font-family: var(--svc-mono); }
+      .svc-when { margin-left: auto; font-size: 11px; color: var(--svc-mut); white-space: nowrap; }
+      .svc-act { flex: none; display: inline-block; min-width: 18px; text-align: center; font-weight: 700; font-size: 11px; border-radius: 4px; padding: 0 3px; line-height: 18px; }
+      .svc-act-M { color: var(--svc-warn); background: var(--svc-warn-bg); }
+      .svc-act-A { color: var(--svc-add); background: var(--svc-add-bg); }
+      .svc-act-D { color: var(--svc-del); background: var(--svc-del-bg); }
+      .svc-act-R { color: var(--svc-info); background: var(--svc-info-bg); }
+      .svc-act-C { color: var(--svc-info); background: var(--svc-info-bg); }
+      .svc-act-Q { color: var(--svc-mut); background: var(--svc-bg-2); }
+      .svc-stats { display: inline-flex; gap: 6px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+      .svc-stat-add { color: var(--svc-add); } .svc-stat-del { color: var(--svc-del); }
+      .svc-note { font-size: 12px; color: var(--svc-mut); padding: 6px 4px; }
+      .svc-error { font-size: 12px; color: var(--svc-del); background: color-mix(in srgb, var(--svc-del) 8%, transparent); border-left: 3px solid var(--svc-del); border-radius: 6px; padding: 8px 11px; white-space: pre-wrap; word-break: break-all; }
+      .svc-banner { font-size: 12px; padding: 8px 11px; border-radius: 8px; background: var(--svc-bg-2); border: 1px solid var(--svc-line); line-height: 1.5; }
+      .svc-banner b { display: block; margin-bottom: 2px; }
+      .svc-empty { height: 100%; min-height: 160px; display: flex; align-items: center; justify-content: center; color: var(--svc-mut); font-size: 12.5px; text-align: center; padding: 20px; box-sizing: border-box; }
+
+      /* detail */
+      .svc-head-path { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--svc-mono); }
+      .svc-head-sub { font-size: 11.5px; color: var(--svc-mut); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .svc-pos { font-size: 11.5px; color: var(--svc-mut); white-space: nowrap; }
+      .svc-navbtn { padding: 2px 9px; line-height: 1; }
+      /* detail: the detail element is the bounded scroll container, so both
+         scrollbars sit at the visible bottom/right edge of the card */
+      .svc-detail { display: flex; flex-direction: column; gap: 10px; flex: 1; min-height: 0; overflow: auto; }
+      .svc-detail.svc-fit { min-height: 0; overflow: hidden; }
+      .svc-filechips { display: flex; flex-wrap: wrap; gap: 6px; }
+      .svc-filechip { font: inherit; max-width: 100%; border: 1px solid var(--svc-line); background: transparent; color: var(--svc-mut); border-radius: 999px; padding: 2px 8px; font-size: 11.5px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--svc-mono); }
+      .svc-filechip:hover, .svc-filechip.svc-on { color: inherit; border-color: var(--svc-accent); }
+      .svc-filesplit { flex: 1; min-height: 0; display: flex; gap: 12px; }
+      .svc-filelist { width: 300px; flex: none; display: flex; flex-direction: column; border: 1px solid var(--svc-line); border-radius: 8px; overflow: hidden; }
+      .svc-filelist-rows { flex: 1; overflow: auto; padding: 4px; }
+      .svc-frow { position: relative; display: flex; align-items: center; gap: 6px; width: 100%; box-sizing: border-box; padding: 6px 9px; border: none; border-radius: 6px; background: transparent; color: inherit; font: inherit; font-size: 12px; cursor: pointer; text-align: left; }
+      .svc-frow:hover { background: var(--svc-bg-2); }
+      .svc-frow.svc-on, .svc-frow.svc-on:hover { background: var(--svc-bg-2); }
+      .svc-frow-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; font-family: var(--svc-mono); }
+      .svc-fileview { flex: 1; min-width: 0; display: flex; flex-direction: column; border: 1px solid var(--svc-line); border-radius: 8px; overflow: hidden; }
+      .svc-fileview-body { flex: 1; overflow: auto; min-height: 0; }
+      /* stacked (few files) mode: the detail scrolls vertically; each diff block
+         carries its own horizontal scrollbar right under the diff */
+      .svc-detail:not(.svc-fit) .svc-fileview-body { overflow-x: auto; overflow-y: hidden; flex: none; max-height: none; }
+
+      /* diff */
+      .svc-file { border: 1px solid var(--svc-line); border-radius: 8px; overflow: hidden; }
+      /* 按文件回放的轮次块：轮次头与其 diff 内容拼为一体 */
+      .svc-round > .svc-file { border-top: none; border-radius: 0 0 8px 8px; }
+      .svc-round > .svc-file-head { border-radius: 8px 8px 0 0; }
+      .svc-file-head { position: sticky; top: -1px; z-index: 2; display: flex; align-items: center; gap: 10px; padding: 7px 12px; background: var(--svc-bg-2); border-bottom: 1px solid var(--svc-line); }
+      .svc-file-head .svc-path { flex: 1; min-width: 0; font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--svc-mono); }
+      .svc-file-note { padding: 10px 12px; font-size: 11.5px; color: var(--svc-mut); }
+      .svc-ctx { padding: 3px 14px; font-size: 11.5px; color: var(--svc-mut); background: var(--svc-bg-2); border-top: 1px solid var(--svc-line-soft); border-bottom: 1px solid var(--svc-line-soft); user-select: none; }
+      .svc-splitrow { display: grid; grid-template-columns: 44px minmax(0,1fr) 44px minmax(0,1fr); }
+      .svc-fileview-body:not(.svc-split-nowrap) .svc-splitrow > .svc-code:nth-child(2) { border-right: 1px solid var(--svc-line); }
+      /* split + no-wrap: two panes, fixed center gutter, synchronized x-scroll */
+      .svc-split-panes { display: grid; grid-template-columns: 1fr 1fr; }
+      .svc-pane { overflow-x: hidden; overflow-y: hidden; min-width: 0; contain: content; will-change: scroll-position; }
+      .svc-pane-l { overflow-x: auto; border-right: 1px solid var(--svc-line); }
+      .svc-pane .svc-splitrow { display: grid; grid-template-columns: 44px minmax(0,1fr); width: max-content; min-width: 100%; }
+      .svc-pane .svc-no { position: sticky; left: 0; z-index: 1; }
+      .svc-pane .svc-code { overflow: visible; }
+      .svc-detail:not(.svc-fit) .svc-fileview-body.svc-split-nowrap { overflow-x: hidden; }
+      .svc-fileview-body.svc-split-nowrap { overflow-x: hidden; }
+      .svc-urow { display: grid; grid-template-columns: 44px minmax(0,1fr); }
+      .svc-no { box-sizing: border-box; text-align: right; padding: 0 8px; font-size: 11px; line-height: 1.6; color: var(--svc-mut); background: var(--svc-bg-2); border-right: 1px solid var(--svc-line-soft); user-select: none; font-family: var(--svc-mono); }
+      /* 全文 diff 视图：未变更区域的行号淡显，突出变更行 */
+      .svc-no-plain { opacity: .55; }
+      /* 全文视图的变更定位导航：绝对定位钉在详情面板右上（不随内容滚动） */
+      .svc-fullnav-abs { position: absolute; top: 6px; right: 10px; z-index: 8; }
+      .svc-fullnav { pointer-events: auto; display: inline-flex; align-items: center; gap: 2px; background: var(--svc-raised); border: 1px solid var(--svc-line); border-radius: 999px; padding: 2px 6px; box-shadow: 0 1px 5px color-mix(in srgb, black 20%, transparent); }
+      .svc-fullnav-btn { padding: 1px 8px; line-height: 1.2; border: none; }
+      .svc-fullnav-pos { font-size: 11px; color: var(--svc-mut); font-variant-numeric: tabular-nums; padding: 0 4px; min-width: 44px; text-align: center; }
+      .svc-fulljump { animation: svcFullJump .9s ease-out; }
+      @keyframes svcFullJump { 0% { filter: brightness(1.7); } 100% { filter: none; } }
+      .svc-no-del { color: var(--svc-del); background: var(--svc-del-bg); } .svc-no-add { color: var(--svc-add); background: var(--svc-add-bg); }
+      .svc-code { display: flex; align-items: flex-start; min-width: 0; overflow: hidden; padding: 0 8px; font-size: 12px; line-height: 1.6; font-family: var(--svc-mono); }
+      .svc-code-text { white-space: pre; min-width: 0; flex: 1 1 auto; overflow-wrap: anywhere; }
+      .svc-wrap .svc-code-text { white-space: pre-wrap; word-break: break-all; overflow-wrap: anywhere; }
+      /* no-wrap mode: rows size to their content so the container scrolls horizontally */
+      .svc-fileview-body:not(.svc-wrap) .svc-splitrow, .svc-fileview-body:not(.svc-wrap) .svc-urow { width: max-content; min-width: 100%; }
+      .svc-fileview-body:not(.svc-wrap) .svc-code { overflow: visible; }
+      .svc-code-del { background: var(--svc-del-bg); } .svc-code-add { background: var(--svc-add-bg); }
+      .svc-code-pad { background: repeating-linear-gradient(135deg, var(--svc-raised) 0 5px, color-mix(in srgb, var(--svc-fg) 8%, var(--svc-raised)) 5px 6px); }
+      .svc-mark { flex: none; width: 14px; user-select: none; text-align: center; }
+      .svc-mark-del { color: var(--svc-del); } .svc-mark-add { color: var(--svc-add); } .svc-mark-ctx { color: var(--svc-mut); }
+      .svc-u-code { padding-left: 12px; }
+      .tok-kw { color: var(--oc-syntax-keyword, color-mix(in srgb, var(--svc-info) 75%, var(--svc-accent))); font-weight: 500; }
+      .tok-str { color: var(--oc-syntax-string, var(--svc-warn)); } .tok-num { color: var(--oc-syntax-number, var(--svc-info)); } .tok-cmt { color: var(--oc-syntax-comment, var(--svc-tert)); font-style: italic; }
+      .svc-btn:focus-visible, .svc-card:focus-visible, .svc-chip:focus-visible, .svc-frow:focus-visible, .svc-filechip:focus-visible { outline: 2px solid var(--svc-accent); outline-offset: 1px; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script src="./main.js"></script>
+  </body>
+</html>

@@ -8,8 +8,9 @@ Replays each AI edit as a unified/split diff (Markdown preview included), groups
 
 ## Install
 
-- In OpenChamber: **Settings → Extensions → Add local extension**, point it at this folder; or
-- from a Git checkout: `openchamber://extensions/install?url=<repository URL>`
+- In OpenChamber: **Settings → Extensions → Add local extension**, point it at this folder; or install from this repository:
+
+  `openchamber://extensions/install?url=https%3A%2F%2Fgithub.com%2FlaughingCavin%2Fopenchamber-svn-changes`
 
 ## Requirements
 

@@ -59,6 +59,8 @@ const md = new MarkdownIt({
     try { return hljs.highlight(code, { language: l, ignoreIllegals: true }).value; } catch { return ""; }
   },
 });
+// 远程图片一律不渲染（只出 alt 文本）：本地 md 预览不应向网络发起任何图片请求
+md.renderer.rules.image = (tokens, idx) => md.utils.escapeHtml(tokens[idx].content ?? "");
 
 type AnyRecord = Record<string, any>;
 type Line = { t: string; s: string };
@@ -80,7 +82,7 @@ function h(tag: string, attrs?: AnyRecord | null, ...children: Array<Node | stri
       else if (k === "title") el.title = String(v);
       else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2).toLowerCase(), v as EventListener);
       else if (k === "disabled") (el as HTMLButtonElement).disabled = true;
-      else if (k.startsWith("data-")) el.setAttribute(k, String(v));
+      else if (k.startsWith("data-") || k.startsWith("aria-") || k === "role") el.setAttribute(k, String(v));
       else (el as any)[k] = v;
     }
   }
@@ -100,6 +102,25 @@ async function svc<T = AnyRecord>(path: string, body: unknown): Promise<T> {
 }
 function dbg(event: string, extra?: AnyRecord) {
   try { void svc("/panel-debug", { event, ts: Date.now(), ...(extra ?? {}) }); } catch {}
+}
+// 请求超时包装：挂起的请求不该把 editsLoading 卡成永久 true（轮询全停）
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error("请求超时")), ms);
+    p.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+  });
+}
+// journal 出现新条目 → 对应文件的全文缓存与失败缓存全部失效（旧全文对齐新 diff 会标错行）
+function invalidateFullFileCaches(entries: AnyRecord[]) {
+  for (const e of entries) {
+    const files = Array.isArray(e.files) ? e.files : [];
+    for (const f of files) {
+      const abs = resolvePath(String(f), dir);
+      if (!abs) continue;
+      fileContentCache.delete(abs);
+      fullFileErrors.delete(abs);
+    }
+  }
 }
 window.addEventListener("error", (e) => dbg("window-error", { msg: String((e as ErrorEvent).message ?? "").slice(0, 200) }));
 window.addEventListener("unhandledrejection", (e) => dbg("unhandled-rejection", { msg: String((e as PromiseRejectionEvent).reason ?? "").slice(0, 200) }));
@@ -124,6 +145,17 @@ function smartWhen(ts: number): string {
   if (sameDay(d, y)) return "昨天 " + hm;
   if (d.getFullYear() === today.getFullYear()) return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`;
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+// 秒级版 smartWhen：轮次卡片用（同分钟多轮需分辨先后，跨天需带日期）
+function smartWhenSec(ts: number): string {
+  const d = new Date(ts);
+  const hms = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  const today = new Date();
+  const y = new Date(today); y.setDate(today.getDate() - 1);
+  if (sameDay(d, today)) return hms;
+  if (sameDay(d, y)) return "昨天 " + hms;
+  if (d.getFullYear() === today.getFullYear()) return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hms}`;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hms}`;
 }
 function fullTime(ts: number): string {
   const d = new Date(ts);
@@ -271,7 +303,10 @@ function codeText(text: string, lang: string): HTMLElement {
 // 链接仅展示不放行跳转；代码块经 highlight 回调接 hljs。
 function renderMarkdown(target: HTMLElement, text: string) {
   target.innerHTML = md.render(text ?? "");
-  for (const a of Array.from(target.querySelectorAll("a"))) a.addEventListener("click", (e) => e.preventDefault());
+  for (const a of Array.from(target.querySelectorAll("a"))) {
+    a.addEventListener("click", (e) => e.preventDefault());
+    a.addEventListener("auxclick", (e) => e.preventDefault()); // 中键新标签页跳转同样拦截
+  }
 }
 // md 变更预览：取一轮 diff 每个 hunk 的新侧内容（上下文行 + 新增行）逐块渲染
 function renderMdPreview(container: HTMLElement, file: File) {
@@ -333,53 +368,40 @@ function saveEditsLayoutPref() {
 }
 function makeSplitter(body: HTMLElement, mode?: () => "side" | "bottom"): HTMLElement {
   const sp = h("div", { class: "svc-splitter", title: "拖动调整分栏大小" });
-  sp.addEventListener("mouseenter", () => {
-    // 诊断：确认悬停事件能否到达分隔条（只记一次，防刷屏）
-    if (!sp.dataset.hoverLogged) { sp.dataset.hoverLogged = "1"; dbg("splitter-hover", { vertical: !!(mode && mode() === "bottom") }); }
-  });
-  sp.addEventListener("mousedown", (e) => {
+  // pointer 事件（非 mouse）：setPointerCapture 需要 pointerId，mouse 事件没有该字段
+  sp.addEventListener("pointerdown", (e) => {
     e.preventDefault();
     const vertical = !!(mode && mode() === "bottom");
-    dbg("splitter-down", { vertical, editsLayout, editsBottomH, leftWidth });
     document.body.classList.add(vertical ? "svc-resizing-vert" : "svc-resizing");
     // 拖动可能滑出 iframe 边界（竖直拖尤其容易从底边出去，事件丢失即"卡死"）——
     // pointer capture 把后续事件锁在分隔条上；try 包裹兼容不支持的环境
     try { sp.setPointerCapture((e as PointerEvent).pointerId); } catch {}
-    if (vertical) {
-      // 上下分栏：竖直拖动调整左列表（上部）高度
-      const startY = (e as MouseEvent).clientY;
-      const startH = editsBottomH;
-      const onMove = (ev: MouseEvent) => {
-        const bodyH = body.getBoundingClientRect().height;
-        editsBottomH = Math.max(BOTTOM_MIN, Math.min(bodyH - 220, startH + (ev.clientY - startY)));
-        applyWidths();
-      };
-      const onUp = () => {
-        document.removeEventListener("mousemove", onMove);
-        document.removeEventListener("mouseup", onUp);
-        document.body.classList.remove("svc-resizing-vert");
-        dbg("splitter-up", { vertical: true, editsBottomH });
-        void svc("/pref", { key: "editsBottomH", value: editsBottomH }).catch(() => {});
-      };
-      document.addEventListener("mousemove", onMove);
-      document.addEventListener("mouseup", onUp);
-      return;
-    }
-    const startX = (e as MouseEvent).clientX;
-    const startW = leftWidth;
-    const onMove = (ev: MouseEvent) => {
-      const bodyW = body.getBoundingClientRect().width;
-      leftWidth = Math.max(LEFT_MIN, Math.min(bodyW - 320, startW + (ev.clientX - startX)));
+    const zoom = parseFloat(document.body.style.zoom || "1") || 1; // 缩放下 clientX/Y 是视觉坐标，宽度值是内容坐标
+    const onMove = (ev: PointerEvent) => {
+      if (vertical) {
+        const bodyH = body.getBoundingClientRect().height / zoom;
+        editsBottomH = Math.max(BOTTOM_MIN, Math.min(bodyH - 220 / zoom, startH + (ev.clientY - startY) / zoom));
+      } else {
+        const bodyW = body.getBoundingClientRect().width / zoom;
+        leftWidth = Math.max(LEFT_MIN, Math.min(bodyW - 320 / zoom, startW + (ev.clientX - startX) / zoom));
+      }
       applyWidths();
     };
-    const onUp = () => {
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-      document.body.classList.remove("svc-resizing");
-      void svc("/pref", { key: "leftWidth", value: leftWidth }).catch(() => {});
+    const onUp = (ev: PointerEvent) => {
+      sp.removeEventListener("pointermove", onMove);
+      sp.removeEventListener("pointerup", onUp);
+      sp.removeEventListener("pointercancel", onUp);
+      document.body.classList.remove(vertical ? "svc-resizing-vert" : "svc-resizing");
+      try { sp.releasePointerCapture(ev.pointerId); } catch {}
+      void svc("/pref", { key: vertical ? "editsBottomH" : "leftWidth", value: vertical ? editsBottomH : leftWidth }).catch(() => {});
     };
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
+    const startY = (e as PointerEvent).clientY;
+    const startX = (e as PointerEvent).clientX;
+    const startH = editsBottomH;
+    const startW = leftWidth;
+    sp.addEventListener("pointermove", onMove);
+    sp.addEventListener("pointerup", onUp);
+    sp.addEventListener("pointercancel", onUp);
   });
   sp.addEventListener("dblclick", () => {
     // 双击复位：上下模式复位列表高度，左右模式复位左栏宽度
@@ -390,14 +412,25 @@ function makeSplitter(body: HTMLElement, mode?: () => "side" | "bottom"): HTMLEl
   return sp;
 }
 async function loadPrefs() {
-  for (const key of ["leftWidth", "editsLayout", "editsBottomH"] as const) {
+  for (const key of ["leftWidth", "editsLayout", "editsBottomH", "defaultDiffView", "defaultWrap", "defaultMdPreview", "uiFontOverride", "codeFontOverride", "uiZoom"] as const) {
     try {
       const r = await svc<{ value?: unknown }>("/pref", { key });
       if (key === "leftWidth" && typeof r.value === "number" && r.value >= LEFT_MIN) leftWidth = r.value;
       if (key === "editsLayout" && (r.value === "side" || r.value === "bottom")) editsLayout = r.value;
       if (key === "editsBottomH" && typeof r.value === "number" && r.value >= BOTTOM_MIN) editsBottomH = r.value;
+      if (key === "defaultDiffView" && (r.value === "side" || r.value === "unified" || r.value === "full")) {
+        prefs.split = r.value !== "unified";
+        prefs.full = r.value === "full";
+      }
+      if (key === "defaultWrap" && typeof r.value === "boolean") prefs.wrap = r.value;
+      if (key === "defaultMdPreview" && typeof r.value === "boolean") prefs.mdPreview = r.value;
+      if (key === "uiFontOverride" && typeof r.value === "string") uiFontOverride = r.value;
+      if (key === "codeFontOverride" && typeof r.value === "string") codeFontOverride = r.value;
+      if (key === "uiZoom" && typeof r.value === "number" && r.value >= 80 && r.value <= 150) uiZoom = r.value;
     } catch {}
   }
+  applyFonts();
+  applyZoom();
   await loadFileRecents();
   applyWidths();
 }
@@ -514,7 +547,7 @@ function seg(container: HTMLElement, items: Array<{ label: string; on: boolean; 
 
 function paintDetail(host: HTMLElement, model: DetailModel, repaint: () => void, onNav?: (idx: number) => void) {
   detailNav = null;
-  fullNav.els = []; fullNav.scroller = null; fullNav.idx = -1;
+  fullNav.els = []; fullNav.scroller = null; fullNav.idx = -1; fullNav.autoJumped = false;
   const many = model.files.length > FILE_LIST_MIN;
   // head bar (title + stats + view controls), body (diff content)
   const { head, body } = rightPanel(host);
@@ -555,7 +588,7 @@ function paintDetail(host: HTMLElement, model: DetailModel, repaint: () => void,
   const renderOne = (f: File, bare: boolean) => {
     if (prefs.full && model.absPathOf) {
       const abs = model.absPathOf(f);
-      if (abs) { renderFullFileInto(detail, f, abs, { wrap: model.wrap, repaint }); return; }
+      if (abs) { renderFullFileInto(detail, f, abs, { wrap: model.wrap, repaint, bare, split: model.split }); return; }
     }
     renderFileDiff(detail, f, { split: model.split, wrap: model.wrap, bare, openPath: model.absPathOf, mdPreview: prefs.mdPreview });
   };
@@ -596,10 +629,11 @@ function paintDetail(host: HTMLElement, model: DetailModel, repaint: () => void,
       viewBar.appendChild(h("span", { class: "svc-path", title: cur.path }, cur.path));
       if (st.added || st.deleted) viewBar.appendChild(h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + st.added), h("span", { class: "svc-stat-del" }, "−" + st.deleted)));
       if (model.absPathOf) for (const b of openButtonsFor(model.absPathOf(cur))) viewBar.appendChild(b);
+      const keepV = viewBody.scrollTop; // 全文重绘保持滚动位置（换行/并排切换不再跳回顶部）
       clear(viewBody);
       if (prefs.full && model.absPathOf) {
         const abs = model.absPathOf(cur);
-        if (abs) { renderFullFileInto(viewBody, cur, abs, { wrap: model.wrap, repaint }); return; }
+        if (abs) { renderFullFileInto(viewBody, cur, abs, { wrap: model.wrap, repaint, bare: true, split: model.split }); requestAnimationFrame(() => { viewBody.scrollTop = keepV; }); return; }
       }
       renderFileDiff(viewBody, cur, { split: model.split, wrap: model.wrap, bare: true, openPath: model.absPathOf, mdPreview: prefs.mdPreview });
     };
@@ -619,7 +653,9 @@ function paintDetail(host: HTMLElement, model: DetailModel, repaint: () => void,
 
 document.addEventListener("keydown", (e) => {
   const t = e.target as HTMLElement | null;
-  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) return;
+  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
+  // 导航只属于 edits/wc 详情；文件查看与设置页不劫持方向键（否则设置页下拉、全文滚动被拦）
+  if (activeView !== "edits" && activeView !== "wc") return;
   if (!detailNav) return;
   if (e.key === "ArrowDown") { e.preventDefault(); detailNav(1); }
   else if (e.key === "ArrowUp") { e.preventDefault(); detailNav(-1); }
@@ -631,8 +667,10 @@ let sessionId: string | null = null;
 let mounted = false;
 let tabs: any = null;
 let editsWrap!: HTMLElement, wcWrap!: HTMLElement;
+let settingsWrap!: HTMLElement, settingsBody!: HTMLElement;
 let editsLeft!: HTMLElement, editsRight!: HTMLElement, wcLeft!: HTMLElement, wcRight!: HTMLElement;
-let activeView: "edits" | "wc" | "file" = "edits";
+let activeView: "edits" | "wc" | "file" | "settings" = "edits";
+let preSettingsView: "edits" | "wc" | "file" = "edits";
 let fileFilter = "";
 let prefs = { split: true, wrap: true, mdPreview: false, full: false };
 
@@ -653,23 +691,25 @@ function childSuffix(e: AnyRecord): string {
 let editsSeq = 0;
 let editsSelected: number | null = null;
 let editsFilter = "";
-let editsGroupBy: "time" | "type" | "file" = "time";
-let editsTypeFilter: "all" | "edit" | "add" | "other" = "all";
+let editsGroupBy: "time" | "type" | "file" | "turn" = "time";
+let editsTypeFilter: "all" | "edit" | "add" | "other" | "del" = "all";
 let editsDateFilter: "all" | "today" | "yesterday" | "older" = "all";
 let editsScopeFilter: "all" | "inproject" = "all";
 let fileSelKey: string | null = null; // 按文件分组模式下当前选中的文件（解析后的绝对路径）
+let turnSelKey: string | null = null; // 按轮次分组模式下当前选中的回合
 let editsPollTimer: ReturnType<typeof setInterval> | null = null;
 // 会话间视图状态快照：切走保存、切回恢复（内存保留最近 12 个会话）
 type EditViewState = {
   view: "edits" | "wc" | "file";  // 该会话离开时所在的页签
   filter: string;
-  groupBy: "time" | "type" | "file";
-  typeFilter: "all" | "edit" | "add" | "other";
+  groupBy: "time" | "type" | "file" | "turn";
+  typeFilter: "all" | "edit" | "add" | "del" | "other";
   dateFilter: "all" | "today" | "yesterday" | "older";
   scopeFilter: "all" | "inproject";
   selected: number | null;        // 记录模式选中的索引（数据重载后按 selectedCallId 重新锚定）
   selectedCallId: string | null;
   fileKey: string | null;         // 文件模式选中的文件
+  turnKey: string | null;         // 轮次模式选中的回合
   leftScroll: number;
   rightScroll: number;
   wcSelected: string | null;      // 工作副本页签选中的文件
@@ -684,7 +724,9 @@ let pendingRightScroll: number | null = null;
 let pendingSelectedCallId: string | null = null;
 let pendingWcLeftScroll: number | null = null;
 let editsActiveFile = 0;
-const editsParsed = new Map<number, File[]>();
+let editsParsed = new Map<number, File[]>(); // 随会话缓存整体切换（sessionEditsCache.parsed）
+// 按会话缓存 journal 拉取结果（指纹命中即复用，切换会话秒开）
+const sessionEditsCache = new Map<string, { fp: string; edits: AnyRecord[]; parsed: Map<number, File[]> }>();
 
 // wc state
 let wcDir: string | null = null; // 会话工程目录（扫描根）
@@ -692,7 +734,8 @@ let wcState: "idle" | "loading" | "ready" = "idle";
 let wcEntries: Array<{ path: string; item: string }> | null = null;
 let wcTruncated = false;
 let wcError: string | null = null;
-let wcSeq = 0;
+let wcScanSeq = 0; // 工作副本扫描专用序号
+let wcDiffSeq = 0; // 单文件 diff 专用序号（与扫描分离，互不判过期）
 let wcSelected: string | null = null; // path
 let wcFilter = "";
 let wcActiveFile = 0;
@@ -820,8 +863,10 @@ function leftPanel(left: HTMLElement): { head: HTMLElement; body: HTMLElement } 
   left.classList.add("svc-panel");
   const head = h("div", { class: "svc-panel-head" });
   const body = h("div", { class: "svc-panel-body" });
+  // 旧滚动位置随 dataset 携带到新 body（消费一次即删）：body 绘画函数里的 rAF 注册晚于
+  // 这里的 rAF，直接 rAF 恢复会被后注册的 `scrollTop = keep(新 body 实为 0)` 覆盖归零
+  if (keep > 0) body.dataset.keep = String(keep);
   left.appendChild(head); left.appendChild(body);
-  if (keep > 0) requestAnimationFrame(() => { body.scrollTop = keep; });
   return { head, body };
 }
 function rightPanel(right: HTMLElement): { head: HTMLElement; body: HTMLElement } {
@@ -838,6 +883,12 @@ function groupedCards(container: HTMLElement, groups: Array<{ title: string; car
     container.appendChild(h("div", { class: "svc-dayhead" }, g.title));
     for (const c of g.cards) container.appendChild(c);
   }
+}
+// body 的滚动保持值：优先 dataset.keep（leftPanel 重建时携带的旧位置，消费一次即删）
+function takeBodyKeep(body: HTMLElement): number {
+  const v = body.dataset.keep;
+  if (v != null) { delete body.dataset.keep; const n = Number(v); return Number.isFinite(n) ? n : 0; }
+  return body.scrollTop;
 }
 function statSpan(added: number, deleted: number) {
   return (added || deleted) ? h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + added), h("span", { class: "svc-stat-del" }, "−" + deleted)) : null;
@@ -858,7 +909,8 @@ function filesOfEdit(i: number): File[] {
         hunks: [{ header: "@@ -0,0 +1," + lines.length + " @@ (新建/整体写入)", oldStart: 0, oldCount: 0, newStart: 1, newCount: lines.length, lines: lines.map((s) => ({ t: "+", s })) }],
       }));
     }
-    if (files.length === 0 && Array.isArray(e.files) && e.files.length) files = e.files.map((p: any) => ({ path: String(p), kind: "raw", hunks: [], raw: [] }));
+    // 删除条目不造 raw 文件壳（空壳会让 paintDetail 走文件渲染而不显示删除说明）
+    if (!e.deleted && files.length === 0 && Array.isArray(e.files) && e.files.length) files = e.files.map((p: any) => ({ path: String(p), kind: "raw", hunks: [], raw: [] }));
     editsParsed.set(i, files);
   }
   return files;
@@ -867,6 +919,7 @@ function filesOfEdit(i: number): File[] {
 // Select a record without rebuilding the list (keeps the left scroll position).
 function selectEdit(i: number) {
   editsSelected = i; editsActiveFile = 0;
+  pendingSelectedCallId = null; // 手动选中即作废会话恢复锚点（否则下次刷新跳回离开时的旧记录）
   editsLeft.querySelectorAll(".svc-card.svc-on").forEach((n) => n.classList.remove("svc-on"));
   editsLeft.querySelector(`.svc-card[data-i="${i}"]`)?.classList.add("svc-on");
   paintEditsRight();
@@ -900,6 +953,7 @@ function saveEditsViewState(sid: string | null) {
     selected: editsSelected,
     selectedCallId: editsSelected != null && editsEntries?.[editsSelected] ? String(editsEntries[editsSelected].callId ?? "") : null,
     fileKey: fileSelKey,
+    turnKey: turnSelKey,
     leftScroll: body ? body.scrollTop : 0,
     rightScroll: detail ? detail.scrollTop : 0,
     wcSelected,
@@ -923,6 +977,7 @@ function applyEditsViewState(sid: string | null): "edits" | "wc" | "file" {
   editsScopeFilter = st?.scopeFilter ?? "all";
   editsSelected = st?.selected ?? null;
   fileSelKey = st?.fileKey ?? null;
+  turnSelKey = st?.turnKey ?? null;
   editsActiveFile = 0;
   pendingSelectedCallId = st?.selectedCallId ?? null;
   pendingLeftScroll = st ? st.leftScroll : null;
@@ -935,31 +990,68 @@ function applyEditsViewState(sid: string | null): "edits" | "wc" | "file" {
 }
 
 function loadEdits() {
-  if (!sessionId || editsLoading) return;
+  if (!sessionId || editsLoading) return Promise.resolve();
+  const sid = sessionId; // 回调只信发起时的会话（防切会话后旧响应写入新会话缓存）
   const seq = ++editsSeq;
-  editsLoading = true;
-  paintEditsLeft();
-  void svc<{ edits: AnyRecord[] }>("/session-edits", { sessionId }).then((r) => {
+  const cached = sessionEditsCache.get(sid);
+  // 指纹命中前的乐观渲染：有缓存直接上屏（无 loading 态），没有才进读取态
+  if (cached) { editsEntries = cached.edits; editsParsed = cached.parsed; }
+  else { editsEntries = null; editsParsed = new Map(); editsLoading = true; paintEditsLeft(); }
+  return withTimeout(svc<{ edits: AnyRecord[]; unchanged?: boolean; fingerprint?: string; error?: string }>("/session-edits", { sessionId: sid, fingerprint: cached?.fp }), 15000).then((r) => {
     if (seq !== editsSeq) return;
     editsLoading = false;
-    editsEntries = r.edits ?? [];
-    editsParsed.clear();
-    // 会话恢复：按 callId 重新锚定选中的记录（journal 新记录插头部，索引会漂移）
-    if (pendingSelectedCallId) {
-      const k = editsEntries.findIndex((e) => String(e.callId ?? "") === pendingSelectedCallId);
-      editsSelected = k >= 0 ? k : null;
-      pendingSelectedCallId = null;
-    } else if (editsSelected != null && editsSelected >= editsEntries.length) {
-      editsSelected = null;
+    // 服务错误体（{error}）不能当成空清单——否则界面谎报"本会话没有改动"
+    if ((r as AnyRecord).error) { editsFetchFailed(sid, String((r as AnyRecord).error)); return; }
+    if (r.unchanged && cached) {
+      // journal 无变化：完全复用缓存（含解析结果）。只有选中锚点漂移时才补重绘——
+      // 无条件重绘会把切换会话时恢复的滚动位置清零
+      editsEntries = cached.edits; editsParsed = cached.parsed;
+      const prevSel = editsSelected;
+      reanchorSelected();
+      if (editsSelected !== prevSel) { paintEditsLeft(); paintEditsRight(); }
+    } else {
+      editsEntries = r.edits ?? [];
+      const parsed = new Map<number, File[]>();
+      editsParsed = parsed;
+      invalidateFullFileCaches(editsEntries);
+      if (r.fingerprint) { sessionEditsCache.set(sid, { fp: r.fingerprint, edits: editsEntries, parsed }); capSessionEditsCache(sid); }
+      reanchorSelected();
+      paintEditsLeft(); paintEditsRight();
     }
-    paintEditsLeft(); paintEditsRight();
   }, (e) => {
     if (seq !== editsSeq) return;
-    editsLoading = false;
-    dbg("edits-fetch-error", { error: String((e as Error)?.message ?? e) });
-    editsEntries = null;
-    paintEditsLeft();
+    editsFetchFailed(sid, String((e as Error)?.message ?? e));
   });
+}
+// 拉取失败：保留缓存数据照常展示（清空会把界面打回空态且轮询 unchanged 不会重绘恢复）
+function editsFetchFailed(sid: string, msg: string) {
+  editsLoading = false;
+  dbg("edits-fetch-error", { error: msg.slice(0, 200) });
+  const c = sessionEditsCache.get(sid);
+  if (c) { editsEntries = c.edits; editsParsed = c.parsed; }
+  else editsEntries = null;
+  paintEditsLeft();
+}
+// 会话恢复/数据重载后的选中重锚定：journal 新记录插头部，索引会漂移，按 callId 校正
+function reanchorSelected() {
+  if (!editsEntries) return;
+  if (pendingSelectedCallId) {
+    const k = editsEntries.findIndex((e) => String(e.callId ?? "") === pendingSelectedCallId);
+    editsSelected = k >= 0 ? k : null;
+    pendingSelectedCallId = null;
+  } else if (editsSelected != null && editsSelected >= editsEntries.length) {
+    editsSelected = null;
+  }
+}
+// 会话缓存上限：超出时淘汰最旧的会话（防多会话使用后缓存无界增长）
+function capSessionEditsCache(keepKey: string) {
+  const MAX = 8;
+  while (sessionEditsCache.size > MAX) {
+    let oldest: string | null = null;
+    for (const k of sessionEditsCache.keys()) { if (k !== keepKey) { oldest = k; break; } }
+    if (!oldest) break;
+    sessionEditsCache.delete(oldest);
+  }
 }
 
 // 轻量轮询：会话有新改动时自动刷新左清单，免手动点「刷新」。
@@ -969,18 +1061,34 @@ function pollEdits() {
   if (document.visibilityState !== "visible") return;
   const ae = document.activeElement;
   if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) return;
+  const sid = sessionId;
   const seq = ++editsSeq;
-  void svc<{ edits: AnyRecord[] }>("/session-edits", { sessionId }).then((r) => {
+  const cached = sessionEditsCache.get(sid);
+  const prev = editsEntries;
+  void withTimeout(svc<{ edits: AnyRecord[]; unchanged?: boolean; fingerprint?: string; error?: string }>("/session-edits", { sessionId: sid, fingerprint: cached?.fp }), 15000).then((r) => {
     if (seq !== editsSeq) return;
+    if ((r as AnyRecord).error) return; // 轮询容忍单次失败，下次轮询重试
+    if (r.unchanged && cached) {
+      editsEntries = cached.edits; editsParsed = cached.parsed;
+      if (!prev) { reanchorSelected(); paintEditsBody(); } // 失败态恢复后补一次绘制
+      return; // 无变化零成本
+    }
     const next = r.edits ?? [];
-    const prev = editsEntries ?? [];
-    const changed = next.length !== prev.length ||
-      (next.length > 0 && prev.length > 0 && (String(next[0].callId ?? "") !== String(prev[0].callId ?? "") || Number(next[0].ts) !== Number(prev[0].ts)));
-    if (!changed) return;
-    // journal 是新记录在前（索引会漂移）：按 callId 锚定当前选中记录
-    const selId = editsSelected != null && prev[editsSelected] ? String(prev[editsSelected].callId ?? "") : "";
+    if (r.fingerprint) {
+      const parsed = new Map<number, File[]>(); // 缓存与现场共用同一个 Map（分离会导致缓存永远不填充）
+      sessionEditsCache.set(sid, { fp: r.fingerprint, edits: next, parsed });
+      capSessionEditsCache(sid);
+      editsParsed = parsed;
+    }
+    const changed = next.length !== prev?.length ||
+      (next.length > 0 && prev && prev.length > 0 && (String(next[0].callId ?? "") !== String(prev[0].callId ?? "") || Number(next[0].ts) !== Number(prev[0].ts)));
+    if (!changed) { editsEntries = next; if (!r.fingerprint) editsParsed = new Map(); return; }
+    invalidateFullFileCaches(next);
+    // journal 是新记录在前（索引会漂移）：优先用会话恢复锚点，其次按 callId 锚定当前选中记录
+    const pendingId = pendingSelectedCallId;
+    pendingSelectedCallId = null;
+    const selId = pendingId ?? (editsSelected != null && prev && prev[editsSelected] ? String(prev[editsSelected].callId ?? "") : "");
     editsEntries = next;
-    editsParsed.clear();
     if (selId) {
       const k = next.findIndex((e) => String(e.callId ?? "") === selId);
       editsSelected = k >= 0 ? k : null;
@@ -990,13 +1098,15 @@ function pollEdits() {
     paintEditsBody();
     // 文件模式下选中文件可能新增了轮次，同步刷新右栏回放
     if (editsGroupBy === "file" && fileSelKey) paintEditsFileRight();
+    if (editsGroupBy === "turn" && turnSelKey) paintEditsTurnRight();
     // 仅当选中记录因轮转/截断消失时才需要收回右侧详情
     if (selId && editsSelected == null) paintEditsRight();
   }, () => { if (seq === editsSeq) editsLoading = false; });
 }
 
 // ---------- edits 视图的过滤/分组判定（模块级：轮次回放与列表共用同一套口径） ----------
-function editKind(e: AnyRecord): "edit" | "add" | "other" {
+function editKind(e: AnyRecord): "edit" | "add" | "del" | "other" {
+  if (e.deleted) return "del";
   return e.tool === "write" || e.tool === "batchWrite" ? "add" : e.tool === "edit" ? "edit" : "other";
 }
 function editInDateRange(ts: number): boolean {
@@ -1036,22 +1146,24 @@ function editFileKey(e: AnyRecord): string {
 
 function paintEditsLeft() {
   const { head } = leftPanel(editsLeft);
-  head.appendChild(searchBox(editsFilter, "搜索文件 / 工具…", (v) => { editsFilter = v; paintEditsBody(); if (editsGroupBy === "file") paintEditsFileRight(); }));
+  head.appendChild(searchBox(editsFilter, "搜索文件 / 工具…", (v) => { editsFilter = v; paintEditsBody(); if (editsGroupBy === "file") paintEditsFileRight(); else if (editsGroupBy === "turn") paintEditsTurnRight(); }));
   head.appendChild(h("span", { class: "svc-pos", title: "记录数", "data-edits-count": "1" }, String((editsEntries ?? []).length)));
   // 过滤/分组工具行：分组方式（时间/类型/文件）+ 类型过滤 + 日期过滤 + 位置过滤
   const bar = h("div", { style: "flex:1 1 100%;display:flex;gap:6px;flex-wrap:wrap;align-items:center;min-width:0" });
   // 重新分组后右栏也要跟着切换视图；改过滤条件时按文件模式的轮次回放要同步刷新
-  const refilter = (apply: () => void) => { apply(); paintEditsLeft(); if (editsGroupBy === "file") paintEditsFileRight(); };
+  const refilter = (apply: () => void) => { apply(); paintEditsLeft(); if (editsGroupBy === "file") paintEditsFileRight(); else if (editsGroupBy === "turn") paintEditsTurnRight(); };
   seg(bar, [
     { label: "按时间", on: editsGroupBy === "time", onClick: () => { editsGroupBy = "time"; paintEditsLeft(); paintEditsRight(); } },
     { label: "按类型", on: editsGroupBy === "type", onClick: () => { editsGroupBy = "type"; paintEditsLeft(); paintEditsRight(); } },
     { label: "按文件", on: editsGroupBy === "file", onClick: () => { editsGroupBy = "file"; paintEditsLeft(); paintEditsRight(); } },
+    { label: "按轮次", on: editsGroupBy === "turn", onClick: () => { editsGroupBy = "turn"; paintEditsLeft(); paintEditsRight(); } },
   ]);
   seg(bar, [
     { label: "全部类型", on: editsTypeFilter === "all", onClick: () => refilter(() => { editsTypeFilter = "all"; }) },
     { label: "修改", on: editsTypeFilter === "edit", onClick: () => refilter(() => { editsTypeFilter = "edit"; }) },
     { label: "新增", on: editsTypeFilter === "add", onClick: () => refilter(() => { editsTypeFilter = "add"; }) },
     { label: "其他", on: editsTypeFilter === "other", onClick: () => refilter(() => { editsTypeFilter = "other"; }) },
+    { label: "删除", on: editsTypeFilter === "del", onClick: () => refilter(() => { editsTypeFilter = "del"; }) },
   ]);
   seg(bar, [
     { label: "全部时间", on: editsDateFilter === "all", onClick: () => refilter(() => { editsDateFilter = "all"; }) },
@@ -1071,7 +1183,7 @@ function paintEditsLeft() {
 function paintEditsBody() {
   const body = editsLeft.querySelector(".svc-panel-body") as HTMLElement | null;
   if (!body) { paintEditsLeft(); return; }
-  const keep = body.scrollTop;
+  const keep = takeBodyKeep(body);
   clear(body);
   const edits = editsEntries ?? [];
   const shown: number[] = [];
@@ -1088,13 +1200,13 @@ function paintEditsBody() {
     const files = Array.isArray(e.files) && e.files.length ? e.files.map(String) : [];
     const sp = files.length ? splitPath(relTo(files[0], dir)) : { name: "（未解析到文件路径）", parent: "" };
     const nameText = files.length > 1 ? `${sp.name}  +${files.length - 1}` : sp.name;
-    const badge = e.tool === "write" ? { letter: "A", cls: "A" } : e.tool === "edit" ? { letter: "M", cls: "M" } : { letter: "M", cls: "R" };
+    const badge = e.deleted ? { letter: "D", cls: "D" } : e.tool === "write" ? { letter: "A", cls: "A" } : e.tool === "edit" ? { letter: "M", cls: "M" } : { letter: "R", cls: "R" };
     const parsed = filesOfEdit(i);
     const st = parsed.length ? statsOf(parsed) : { added: 0, deleted: 0 };
     const child = childSuffix(e);
     return h("button", { class: "svc-card" + (editsSelected === i ? " svc-on" : ""), type: "button", "data-i": String(i), onClick: () => selectEdit(i) },
       h("div", { class: "svc-card-meta" }, h("span", { class: "svc-act svc-act-" + badge.cls }, badge.letter), h("span", { class: "svc-card-path", title: files[0] ?? "" }, nameText), h("span", { class: "svc-when", title: fullTime(Number(e.ts)) }, smartWhen(Number(e.ts)))),
-      h("div", { class: "svc-card-meta" }, h("span", null, `${e.tool}${child}`), parsed.length ? statSpan(st.added, st.deleted) : h("span", null, "无 diff"), h("span", { class: "svc-dir", title: sp.parent }, sp.parent)));
+      h("div", { class: "svc-card-meta" }, h("span", null, `${e.tool}${child}`), parsed.length ? statSpan(st.added, st.deleted) : h("span", null, e.deleted ? "已删除" : "无 diff"), h("span", { class: "svc-dir", title: sp.parent }, sp.parent)));
   };
   if (editsGroupBy === "file") {
     // 按文件分组：一个文件一张卡片（跨轮次合并，显示轮数与累计统计），点击右侧按轮次回放
@@ -1115,21 +1227,45 @@ function paintEditsBody() {
       }
       const sp = splitPath(key);
       const first = edits[idxs[0]];
-      const isAdd = editKind(first) === "add";
+      const kind0 = editKind(first);
+      const act = kind0 === "add" ? { cls: "A", letter: "A" } : kind0 === "del" ? { cls: "D", letter: "D" } : { cls: "M", letter: "M" };
       body.appendChild(h("button", { class: "svc-card" + (fileSelKey === key ? " svc-on" : ""), type: "button", "data-f": key, onClick: () => { fileSelKey = key; editsSelected = null; paintEditsBody(); paintEditsFileRight(); } },
-        h("div", { class: "svc-card-meta" }, h("span", { class: "svc-act svc-act-" + (isAdd ? "A" : "M") }, isAdd ? "A" : "M"), h("span", { class: "svc-card-path", title: key }, sp.name), h("span", { class: "svc-when", title: fullTime(Number(first.ts)) }, idxs.length + " 轮")),
+        h("div", { class: "svc-card-meta" }, h("span", { class: "svc-act svc-act-" + act.cls }, act.letter), h("span", { class: "svc-card-path", title: key }, sp.name), h("span", { class: "svc-when", title: fullTime(Number(first.ts)) }, idxs.length + " 轮")),
         h("div", { class: "svc-card-meta" }, (added || deleted) ? statSpan(added, deleted) : h("span", null, "无 diff"), h("span", { class: "svc-dir", title: sp.parent }, sp.parent))));
     }
   } else if (editsGroupBy === "type") {
     // 按修改类型分组：修改（edit）→ 新增（write）→ 其他
-    const kindLabel: Record<string, string> = { edit: "修改", add: "新增", other: "其他" };
+    const kindLabel: Record<string, string> = { edit: "修改", add: "新增", del: "删除", other: "其他" };
     const groups: Array<{ title: string; cards: HTMLElement[] }> = [];
-    for (const k of ["edit", "add", "other"]) {
+    for (const k of ["edit", "add", "del", "other"]) {
       const idx = shown.filter((i) => editKind(edits[i]) === k);
       if (idx.length === 0) continue;
       groups.push({ title: `${kindLabel[k]}（${idx.length}）`, cards: idx.map(makeCard) });
     }
     groupedCards(body, groups);
+  } else if (editsGroupBy === "turn") {
+    // 按轮次分组：一个回合一张卡片（第N轮 + 条数 + 类型摘要 + 统计），点击右侧整体回放
+    const turns = buildEditsTurns(edits, shown);
+    const nums = buildTurnNumbers(edits);
+    for (const t of turns) {
+      const idxs = t.idxs;
+      const first = edits[idxs[0]], last = edits[idxs[idxs.length - 1]];
+      const num = nums.get(t.key) ?? 0;
+      const files = idxs.flatMap((i) => (Array.isArray(edits[i].files) ? edits[i].files.map(String) : []));
+      const fileCount = new Set(files).size;
+      const kinds = { edit: 0, add: 0, del: 0, other: 0 };
+      for (const i of idxs) kinds[editKind(edits[i]) as "edit" | "add" | "del" | "other"] += 1;
+      const kindText = [["修改", kinds.edit], ["新增", kinds.add], ["删除", kinds.del], ["其他", kinds.other]].filter((x) => x[1] as number > 0).map((x) => x[0] + " " + x[1]).join(" · ");
+      let added = 0, deleted = 0;
+      for (const i of idxs) for (const f of filesOfEdit(i)) { const s = countChanges(f); added += s.added; deleted += s.deleted; }
+      const timeRange = fullTime(Number(last.ts)).slice(11, 16) !== fullTime(Number(first.ts)).slice(11, 16)
+        ? `${smartWhen(Number(last.ts))} – ${fullTime(Number(first.ts)).slice(11, 16)}`
+        : smartWhen(Number(first.ts));
+      const child = childSuffix(first); // 子代理回合带上派发描述与代理类型
+      body.appendChild(h("button", { class: "svc-card" + (turnSelKey === t.key ? " svc-on" : ""), type: "button", "data-t": t.key, title: `第 ${num} 轮 · ${fullTime(Number(last.ts))} – ${fullTime(Number(first.ts))}`, onClick: () => { turnSelKey = t.key; editsSelected = null; editsActiveFile = 0; paintEditsBody(); paintEditsTurnRight(); } },
+        h("div", { class: "svc-card-meta" }, h("span", { class: "svc-card-path", title: kindText }, `第 ${num} 轮 · ${idxs.length} 条改动 · ${fileCount} 文件`), h("span", { class: "svc-when", title: timeRange }, smartWhenSec(Number(first.ts)))),
+        h("div", { class: "svc-card-meta" }, h("span", null, kindText + child), (added || deleted) ? statSpan(added, deleted) : null)));
+    }
   } else {
     // group by day, newest first (journal is already newest-first)
     const groups: Array<{ title: string; cards: HTMLElement[] }> = [];
@@ -1150,12 +1286,105 @@ function paintEditsBody() {
   }
 }
 
+// 按轮次分组：优先按 journal 的 turnId（= opencode messageID，一条助手消息即一个回合）；
+// 旧记录无 turnId 时按时间间隙聚类（间隔 >180s 或跨会话即切分）。返回按时间倒序的回合列表。
+function buildEditsTurns(edits: AnyRecord[], shown: number[]): Array<{ key: string; idxs: number[] }> {
+  // 先对全会话条目聚类一次，再把筛选子集映射进去——在筛选后的子集上聚类会让簇键
+  // 随筛选变化（簇首被筛掉 → 键变 → 编号表查不到 → 显示"第 0 轮"）
+  const shownSet = new Set(shown);
+  const out: Array<{ key: string; idxs: number[] }> = [];
+  for (const t of clusterEditsTurns(edits, edits.map((_, i) => i))) {
+    const idxs = t.idxs.filter((i) => shownSet.has(i));
+    if (idxs.length > 0) out.push({ key: t.key, idxs });
+  }
+  return out;
+}
+// 全量聚类（编号表与列表共用同一口径）；簇键 = 簇内最旧条目的 callId/ts——
+// 新记录只会加入簇头或开新簇，已有簇的键保持稳定（turnSelKey 选中不丢）
+function clusterEditsTurns(edits: AnyRecord[], idxs: number[]): Array<{ key: string; idxs: number[] }> {
+  const byId = new Map<string, number[]>();
+  const noId: number[] = [];
+  for (const i of idxs) {
+    const t = edits[i].turnId;
+    if (typeof t === "string" && t) {
+      let a = byId.get(t);
+      if (!a) { a = []; byId.set(t, a); }
+      a.push(i);
+    } else {
+      noId.push(i);
+    }
+  }
+  const turns: Array<{ key: string; idxs: number[] }> = [];
+  for (const [t, a] of byId) turns.push({ key: "id:" + t, idxs: a });
+  let cur: number[] | null = null;
+  let curTs = 0;
+  let curSid = "";
+  for (const i of noId) {
+    const ts = Number(edits[i].ts);
+    const sid = String(edits[i].sessionId ?? "");
+    if (!cur || curTs - ts > 180_000 || sid !== curSid) {
+      cur = [];
+      curTs = ts; curSid = sid;
+      turns.push({ key: "", idxs: cur }); // 闭簇后补键
+    }
+    cur.push(i); curTs = ts;
+  }
+  for (const t of turns) {
+    if (!t.key) {
+      const oldest = t.idxs[t.idxs.length - 1];
+      t.key = "gap:" + String(edits[oldest].callId ?? edits[oldest].ts) + ":" + String(edits[oldest].sessionId ?? "");
+    }
+  }
+  turns.sort((a, b) => Number(edits[b.idxs[0]].ts) - Number(edits[a.idxs[0]].ts));
+  return turns;
+}
+// 轮次编号：对全会话条目（含被筛掉的）按时间正序编第 N 轮——编号稳定，不随筛选变化
+function buildTurnNumbers(edits: AnyRecord[]): Map<string, number> {
+  const turns = clusterEditsTurns(edits, edits.map((_, i) => i)).slice().sort((a, b) => Number(edits[a.idxs[0]].ts) - Number(edits[b.idxs[0]].ts));
+  const map = new Map<string, number>();
+  turns.forEach((t, i) => map.set(t.key, i + 1));
+  return map;
+}
+// 按轮次模式的右栏：选中回合的全部文件合并为一个 paintDetail（多文件自动主从/全文/全文定位全部复用）
+function paintEditsTurnRight() {
+  detailNav = null;
+  const edits = editsEntries ?? [];
+  const shown: number[] = [];
+  edits.forEach((e, i) => { if (editMatchesFilters(e)) shown.push(i); });
+  const turns = buildEditsTurns(edits, shown);
+  const nums = buildTurnNumbers(edits);
+  const t = turns.find((x) => x.key === turnSelKey);
+  const { head, body } = rightPanel(editsRight);
+  if (!t) {
+    body.appendChild(h("div", { class: "svc-empty" }, (editsLayout === "bottom" ? "在上方" : "在左侧") + "选择一个轮次，这里回放该次变更的全部文件与 diff"));
+    return;
+  }
+  const idxs = t.idxs;
+  const num = nums.get(t.key) ?? 0;
+  const files = idxs.flatMap((i) => filesOfEdit(i));
+  const fileCount = new Set(idxs.flatMap((i) => (Array.isArray(edits[i].files) ? edits[i].files.map(String) : []))).size;
+  const st = statsOf(files);
+  const kinds = { edit: 0, add: 0, del: 0, other: 0 };
+  for (const i of idxs) kinds[editKind(edits[i]) as "edit" | "add" | "del" | "other"] += 1;
+  const kindText = [["修改", kinds.edit], ["新增", kinds.add], ["删除", kinds.del], ["其他", kinds.other]].filter((x) => x[1] as number > 0).map((x) => x[0] + " " + x[1]).join(" · ");
+  const first = edits[idxs[0]], last = edits[idxs[idxs.length - 1]];
+  paintDetail(editsRight, {
+    title: `第 ${num} 轮 · ${idxs.length} 条改动 · ${fileCount} 文件`,
+    sub: `${kindText} · ${fullTime(Number(last.ts))} – ${fullTime(Number(first.ts))}${(st.added || st.deleted) ? ` · ${st.added > 0 ? "+" + st.added : ""}${st.deleted > 0 ? "−" + st.deleted : ""}` : ""}`,
+    files, activeFile: editsActiveFile, split: prefs.split, wrap: prefs.wrap,
+    absPathOf: (f) => resolvePath(f.path, dir),
+    note: "该轮次没有结构化 diff（通常是新建文件或 shell 命令改的）。",
+  }, () => paintEditsTurnRight(), (idx) => { editsActiveFile = idx; fullNav.idx = -1; fullNav.autoJumped = false; paintEditsTurnRight(); });
+  void head;
+}
+
 function paintEditsRight() {
   if (editsGroupBy === "file") { paintEditsFileRight(); return; }
+  if (editsGroupBy === "turn") { paintEditsTurnRight(); return; }
   if (editsSelected == null || !editsEntries || !editsEntries[editsSelected]) {
     detailNav = null;
     const { body } = rightPanel(editsRight);
-    body.appendChild(h("div", { class: "svc-empty" }, "在左侧选择一条改动记录，这里显示它的 diff"));
+    body.appendChild(h("div", { class: "svc-empty" }, (editsLayout === "bottom" ? "在上方" : "在左侧") + "选择一条改动记录，这里显示它的 diff"));
     return;
   }
   const i = editsSelected;
@@ -1167,8 +1396,8 @@ function paintEditsRight() {
     sub: `${e.tool} · ${fullTime(Number(e.ts))}${files0.length > 1 ? ` · 共 ${files0.length} 个文件` : ""}${!e.diff && e.content ? " · 新建/整体写入，以下为写入内容" : ""}`,
     files, activeFile: editsActiveFile, split: prefs.split, wrap: prefs.wrap,
     absPathOf: (f) => resolvePath(f.path, dir),
-    note: "这条改动没有结构化 diff（通常是新建文件或 shell 命令改的），去「工作副本」视图看该文件与 BASE 的差异。",
-  }, () => paintEditsRight(), (idx) => { editsActiveFile = idx; paintEditsRight(); });
+    note: e.deleted ? "该条为删除操作记录（bash 删除命令），文件已不存在，无 diff 可显示。" : "这条改动没有结构化 diff（通常是新建文件或 shell 命令改的），去「工作副本」视图看该文件与 BASE 的差异。",
+  }, () => paintEditsRight(), (idx) => { editsActiveFile = idx; fullNav.idx = -1; fullNav.autoJumped = false; paintEditsRight(); });
 }
 
 // 按文件模式的右栏：选中文件的全部修改轮次逐段回放（最新一轮在最上，轮次序号按时间正序）
@@ -1176,7 +1405,7 @@ function paintEditsFileRight() {
   detailNav = null;
   const { head, body } = rightPanel(editsRight);
   if (!fileSelKey) {
-    body.appendChild(h("div", { class: "svc-empty" }, "在左侧选择一个文件，这里按修改轮次回放它的每次变更"));
+    body.appendChild(h("div", { class: "svc-empty" }, (editsLayout === "bottom" ? "在上方" : "在左侧") + "选择一个文件，这里按修改轮次回放它的每次变更"));
     return;
   }
   const edits = editsEntries ?? [];
@@ -1239,18 +1468,20 @@ function paintEditsFileRight() {
 }
 
 // ---------- wc view ----------
-function resetWcData() { wcState = "idle"; wcEntries = null; wcError = null; wcSelected = null; wcSeq++; wcParsed.clear(); }
+function resetWcData() { wcState = "idle"; wcEntries = null; wcError = null; wcSelected = null; wcScanSeq++; wcDiffSeq++; wcParsed.clear(); wcDiffLoading = false; }
 
 // 会话改动模式：只扫描本会话（含子代理）改过且位于工程内的文件——
 // 目标清单来自 journal，svn status --targets 定点查询，免全树扫描。
 async function scanWcSession() {
   if (!wcDir || wcState === "loading") return;
   dbg("wc-scan-session", { dir: wcDir });
-  const seq = ++wcSeq;
-  wcState = "loading"; wcSelected = null;
+  const seq = ++wcScanSeq; // 扫描与单文件 diff 各用独立序号（共用会让 diff 请求把扫描判过期，左栏卡在"扫描中…"）
+  wcState = "loading";
+  const want = wcSelected; // 会话恢复的选中文件；扫描开始即清（扫描完成后重新拉取）
+  wcSelected = null;
   paintWcLeft(); paintWcRight();
   const edits = await fetchEdits();
-  if (seq !== wcSeq) return;
+  if (seq !== wcScanSeq) return;
   const base = dir ? dir.replace(/[\\/]+$/, "").toLowerCase() + "\\" : "";
   const targets: string[] = [];
   const seenT = new Set<string>();
@@ -1273,17 +1504,17 @@ async function scanWcSession() {
     return;
   }
   void svc<{ entries?: Array<{ path: string; item: string }>; truncated?: boolean; error?: string }>("/svn-status", { directory: wcDir, targets }).then((r) => {
-    if (seq !== wcSeq) return;
+    if (seq !== wcScanSeq) return;
     wcState = "ready";
     if (r.error) { wcError = r.error; dbg("wc-scan-error", { error: r.error }); wcEntries = null; }
     else {
       wcError = null; wcEntries = r.entries ?? []; wcTruncated = !!r.truncated;
       paintWcLeft();
       // 会话恢复的选中文件：扫描完成后自动拉取其 diff
-      if (wcSelected) openWcFileDiff(wcSelected);
+      if (want) openWcFileDiff(want);
     }
   }, (e) => {
-    if (seq !== wcSeq) return;
+    if (seq !== wcScanSeq) return;
     wcState = "ready"; wcError = String((e as Error)?.message ?? e); dbg("wc-scan-error", { error: wcError });
     paintWcLeft();
   });
@@ -1310,7 +1541,7 @@ function paintWcLeft() {
 function paintWcBody() {
   const body = wcLeft.querySelector(".svc-panel-body") as HTMLElement | null;
   if (!body) { paintWcLeft(); return; }
-  const keep = body.scrollTop;
+  const keep = takeBodyKeep(body);
   clear(body);
   // 与 BASE 对比的状态呈现：不在 BASE 里=新增（unversioned 归并），BASE 有但本地没有=删除（missing 归并）
   const all = wcEntries!;
@@ -1350,11 +1581,11 @@ function openWcFileDiff(path: string) {
   selectWc(path);
   const cached = wcParsed.get(path);
   if (cached) { paintWcRight(); return; }
-  const seq = ++wcSeq;
+  const seq = ++wcDiffSeq;
   wcDiffLoading = true;
   paintWcRight();
   void svc<{ diff?: string; truncated?: boolean; error?: string }>("/svn-diff", { directory: wcDir, path }).then((r) => {
-    if (seq !== wcSeq || wcSelected !== path) return;
+    if (seq !== wcDiffSeq || wcSelected !== path) return;
     wcDiffLoading = false;
     if (r.error) { wcParsed.set(path, []); (wcRight as any)._err = r.error; }
     else {
@@ -1365,7 +1596,7 @@ function openWcFileDiff(path: string) {
     }
     paintWcRight();
   }, (e) => {
-    if (seq !== wcSeq) return;
+    if (seq !== wcDiffSeq) return;
     wcDiffLoading = false; wcParsed.set(path, []); (wcRight as any)._err = String((e as Error)?.message ?? e);
     paintWcRight();
   });
@@ -1384,7 +1615,7 @@ function paintWcRight() {
     split: prefs.split, wrap: prefs.wrap,
     absPathOf: (f) => resolvePath(f.path, wcDir),
     note: (wcRight as any)._err ? ("svn diff 失败：" + (wcRight as any)._err) : "该文件没有可显示的文本差异。",
-  }, () => paintWcRight(), (idx) => { wcActiveFile = idx; paintWcRight(); });
+  }, () => paintWcRight(), (idx) => { wcActiveFile = idx; fullNav.idx = -1; fullNav.autoJumped = false; paintWcRight(); });
 }
 
 // ---------- layout & lifecycle ----------
@@ -1397,10 +1628,194 @@ function syncHeaderDir() {
   if (val) val.textContent = dir ?? "（无工程目录）";
   headerDirEl.title = dir ?? "";
 }
+// 设置图标（sliders）
+function gearIcon(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("width", "13"); svg.setAttribute("height", "13");
+  svg.setAttribute("fill", "none"); svg.setAttribute("stroke", "currentColor"); svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round"); svg.setAttribute("stroke-linejoin", "round");
+  for (const d of [["4", "21", "4", "14"], ["4", "10", "4", "3"], ["12", "21", "12", "12"], ["12", "8", "12", "3"], ["20", "21", "20", "16"], ["20", "12", "20", "3"], ["1", "14", "7", "14"], ["9", "8", "15", "8"], ["17", "16", "23", "16"]]) {
+    const l = document.createElementNS(ns, "line");
+    l.setAttribute("x1", d[0]); l.setAttribute("y1", d[1]); l.setAttribute("x2", d[2]); l.setAttribute("y2", d[3]);
+    svg.appendChild(l);
+  }
+  return svg;
+}
+function toggleSettings() {
+  if (activeView === "settings") showView(preSettingsView || "edits");
+  else {
+    if (activeView !== "settings") preSettingsView = activeView as "edits" | "wc" | "file";
+    showView("settings");
+  }
+}
+// —— 设置页（字体/缩放/默认偏好；全部 /pref 持久化，改动即时生效） ——
+function saveSettingsPref(key: string, value: unknown) { void svc("/pref", { key, value }).catch(() => {}); }
+// 字体安装检测：量宽法（未安装族名会回退到后续字体，宽度必然一致）
+function fontInstallHint(stack: string): string {
+  const first = stack.split(",")[0]?.trim().replace(/^["']|["']$/g, "") ?? "";
+  if (!first) return "";
+  try {
+    const probe = (ff: string) => {
+      const el = h("span", { style: "position:absolute;visibility:hidden;white-space:pre;font-size:32px;font-family:" + ff }, "MmWw漢字ii");
+      document.body.appendChild(el);
+      const w = el.getBoundingClientRect().width;
+      el.remove();
+      return w;
+    };
+    const base = probe("monospace");
+    const test = probe("'" + first.replace(/'/g, "") + "', monospace");
+    return Math.abs(base - test) > 0.5 ? "✓ 已安装「" + first + "」" : "⚠ 未安装「" + first + "」——显示将回退到后续字体（检查拼写，如 Maple 不是 Mapple）";
+  } catch { return ""; }
+}
+function buildSettingsInto(host: HTMLElement) {
+  clear(host);
+  const wrap = h("div", { style: "max-width:760px" });
+  host.appendChild(wrap);
+  wrap.appendChild(h("div", { class: "svc-set-title" }, "设置"));
+  const inputStyle = "flex:1;min-width:0;box-sizing:border-box;border:1px solid var(--svc-line);background:transparent;color:inherit;border-radius:7px;padding:6px 9px;font:inherit;font-size:12px;font-family:var(--svc-mono)";
+  const block = (label: string) => {
+    const b = h("div", { class: "svc-set-block" });
+    b.appendChild(h("div", { class: "svc-set-label" }, label));
+    wrap.appendChild(b);
+    return b;
+  };
+  const segRow = (b: HTMLElement, items: Array<{ label: string; on: boolean; onClick: () => void }>) => {
+    const row = h("div", { class: "svc-set-row" });
+    seg(row, items);
+    b.appendChild(row);
+    return row;
+  };
+  const rebuild = () => buildSettingsInto(host);
+  // 已安装字体下拉（服务端枚举注册表，面板生命周期内缓存）：选中即替换输入框并生效
+  let installedFontsPromise: Promise<string[]> | null = null;
+  const ensureInstalledFonts = (): Promise<string[]> => {
+    if (!installedFontsPromise) installedFontsPromise = svc<{ fonts?: string[] }>("/fonts", {}).then((r) => (Array.isArray(r.fonts) ? r.fonts : [])).catch(() => []);
+    return installedFontsPromise;
+  };
+  const fontPicker = (input: HTMLInputElement, hintEl: HTMLElement, apply: (v: string) => void): HTMLElement => {
+    const sel = h("select", {
+      style: "flex:none;width:auto;box-sizing:border-box;border:1px solid var(--svc-line);background:transparent;color:inherit;border-radius:7px;padding:5px 8px;font:inherit;font-size:12px;max-width:45%",
+      title: "从本机已安装字体中选择（选中即替换输入框）",
+      onChange: (e: Event) => {
+        const v = (e.target as HTMLSelectElement).value;
+        (e.target as HTMLSelectElement).selectedIndex = 0;
+        if (!v) return;
+        input.value = v;
+        apply(v);
+        hintEl.textContent = fontInstallHint(v);
+      },
+    }, h("option", { value: "" }, "选择已安装字体填入…"));
+    void ensureInstalledFonts().then((fonts) => {
+      for (const f of fonts) sel.appendChild(h("option", { value: f }, f));
+      (sel.firstChild as HTMLOptionElement).textContent = fonts.length > 0 ? "选择已安装字体填入…（" + fonts.length + "）" : "未获取到已安装字体";
+    });
+    return sel;
+  };
+
+  // —— 界面字体 ——
+  const uiBlock = block("界面字体");
+  segRow(uiBlock, [
+    { label: "跟随 Chamber", on: uiFontOverride === "", onClick: () => { uiFontOverride = ""; saveSettingsPref("uiFontOverride", ""); applyFonts(); rebuild(); } },
+    { label: "自定义", on: uiFontOverride !== "", onClick: () => { if (uiFontOverride === "") uiFontOverride = "Segoe UI"; saveSettingsPref("uiFontOverride", uiFontOverride); applyFonts(); rebuild(); } },
+  ]);
+  const uiInput = h("input", { style: inputStyle, maxlength: 100, placeholder: "字体栈，逗号分隔，如：Noto Sans SC, Segoe UI", value: uiFontOverride, onInput: (e: Event) => { uiFontOverride = (e.target as HTMLInputElement).value; saveSettingsPref("uiFontOverride", uiFontOverride); applyFonts(); uiHintEl.textContent = fontInstallHint(uiFontOverride); } });
+  const uiHintEl = h("div", { class: "svc-set-hint" }, fontInstallHint(uiFontOverride));
+  const uiApply = (v: string) => { uiFontOverride = v; saveSettingsPref("uiFontOverride", v); applyFonts(); uiHintEl.textContent = fontInstallHint(v); };
+  const uiRow = h("div", { class: "svc-set-row" });
+  uiRow.appendChild(fontPicker(uiInput, uiHintEl, uiApply));
+  uiRow.appendChild(uiInput);
+  uiBlock.appendChild(uiRow);
+  uiBlock.appendChild(uiHintEl);
+  uiBlock.appendChild(h("div", { class: "svc-set-hint" }, "用逗号分隔备用字体（整体最多 100 字符）。中文字体会在保存时自动补入回退链，无需手写。"));
+
+  // —— 代码字体 ——
+  const codeBlock = block("代码字体");
+  segRow(codeBlock, [
+    { label: "跟随 Chamber", on: codeFontOverride === "", onClick: () => { codeFontOverride = ""; saveSettingsPref("codeFontOverride", ""); applyFonts(); rebuild(); } },
+    { label: "自定义", on: codeFontOverride !== "", onClick: () => { if (codeFontOverride === "") codeFontOverride = "Consolas"; saveSettingsPref("codeFontOverride", codeFontOverride); applyFonts(); rebuild(); } },
+  ]);
+  const codeInput = h("input", { style: inputStyle, maxlength: 100, placeholder: "字体栈，逗号分隔，如：Maple Mono NF CN, Consolas", value: codeFontOverride, onInput: (e: Event) => { codeFontOverride = (e.target as HTMLInputElement).value; saveSettingsPref("codeFontOverride", codeFontOverride); applyFonts(); codeHintEl.textContent = fontInstallHint(codeFontOverride); } });
+  const codeHintEl = h("div", { class: "svc-set-hint" }, fontInstallHint(codeFontOverride));
+  const codeApply = (v: string) => { codeFontOverride = v; saveSettingsPref("codeFontOverride", v); applyFonts(); codeHintEl.textContent = fontInstallHint(v); };
+  const codeRow = h("div", { class: "svc-set-row" });
+  codeRow.appendChild(fontPicker(codeInput, codeHintEl, codeApply));
+  codeRow.appendChild(codeInput);
+  codeBlock.appendChild(codeRow);
+  codeBlock.appendChild(codeHintEl);
+  codeBlock.appendChild(h("div", { class: "svc-set-hint" }, "作用于 diff 代码、文件预览、路径与版本号。"));
+
+  // —— 界面缩放 ——
+  const zoomBlock = block("界面缩放");
+  const zoomRow = h("div", { class: "svc-set-row" });
+  const zoomVal = h("span", { class: "svc-set-hint", style: "min-width:44px;text-align:right" }, uiZoom + "%");
+  const range = h("input", { type: "range", min: 80, max: 150, step: 5, value: String(uiZoom), style: "flex:1;accent-color:var(--svc-accent)", onInput: (e: Event) => { uiZoom = Number((e.target as HTMLInputElement).value); zoomVal.textContent = uiZoom + "%"; saveSettingsPref("uiZoom", uiZoom); applyZoom(); } });
+  zoomRow.appendChild(range); zoomRow.appendChild(zoomVal);
+  zoomBlock.appendChild(zoomRow);
+
+  // —— diff 默认视图 ——
+  const diffBlock = block("diff 默认视图");
+  segRow(diffBlock, [
+    { label: "并排", on: prefs.split && !prefs.full, onClick: () => { prefs.split = true; prefs.full = false; saveSettingsPref("defaultDiffView", "side"); rebuild(); } },
+    { label: "统一", on: !prefs.split && !prefs.full, onClick: () => { prefs.split = false; prefs.full = false; saveSettingsPref("defaultDiffView", "unified"); rebuild(); } },
+    { label: "全文", on: prefs.full, onClick: () => { prefs.full = true; saveSettingsPref("defaultDiffView", "full"); rebuild(); } },
+  ]);
+  segRow(diffBlock, [
+    { label: "换行：" + (prefs.wrap ? "开" : "关"), on: false, onClick: () => { prefs.wrap = !prefs.wrap; saveSettingsPref("defaultWrap", prefs.wrap); rebuild(); } },
+    { label: "Markdown 预览：" + (prefs.mdPreview ? "开" : "关"), on: false, onClick: () => { prefs.mdPreview = !prefs.mdPreview; saveSettingsPref("defaultMdPreview", prefs.mdPreview); rebuild(); } },
+  ]);
+  diffBlock.appendChild(h("div", { class: "svc-set-hint" }, "默认值对新打开的详情生效；详情页里的切换按钮只影响当次。"));
+
+  // —— 布局 ——
+  const layoutBlock = block("「AI 每次改动」布局");
+  segRow(layoutBlock, [
+    { label: "详情在右", on: editsLayout === "side", onClick: () => { editsLayout = "side"; saveEditsLayoutPref(); applyWidths(); rebuild(); } },
+    { label: "详情在下", on: editsLayout === "bottom", onClick: () => { editsLayout = "bottom"; saveEditsLayoutPref(); applyWidths(); rebuild(); } },
+  ]);
+
+  // —— 恢复默认 ——
+  wrap.appendChild(h("button", { class: "svc-btn", type: "button", style: "margin-top:14px", onClick: () => {
+    uiFontOverride = ""; codeFontOverride = ""; uiZoom = 100;
+    prefs.split = true; prefs.full = false; prefs.wrap = true; prefs.mdPreview = false;
+    saveSettingsPref("uiFontOverride", ""); saveSettingsPref("codeFontOverride", "");
+    saveSettingsPref("uiZoom", 100); saveSettingsPref("defaultDiffView", "side");
+    saveSettingsPref("defaultWrap", true); saveSettingsPref("defaultMdPreview", false);
+    applyFonts(); applyZoom(); rebuild();
+  } }, "恢复默认"));
+}
+let refreshBtnEl: HTMLButtonElement | null = null;
+let refreshLabelEl: HTMLElement | null = null;
+let refreshRestoreTimer: ReturnType<typeof setTimeout> | null = null;
 function refreshActiveView() {
-  if (activeView === "edits") { editsSeq++; editsLoading = false; loadEdits(); }
-  else if (activeView === "wc") { if (wcDir && sessionId) void scanWcSession(); }
-  else if (activeView === "file" && fileSelPath) { fileContentCache.delete(fileSelPath); selectFileView(fileSelPath); }
+  const btn = refreshBtnEl;
+  const label = refreshLabelEl;
+  if (!btn || !label) { doRefreshActiveView(); return; }
+  if (btn.disabled) return;
+  btn.disabled = true;
+  label.textContent = "刷新中…";
+  doRefreshActiveView().then(() => {
+    label.textContent = "✓ 已刷新";
+    if (refreshRestoreTimer) clearTimeout(refreshRestoreTimer);
+    refreshRestoreTimer = setTimeout(() => { label.textContent = "刷新"; btn.disabled = false; }, 1200);
+  }, () => {
+    label.textContent = "刷新失败";
+    btn.disabled = false;
+  });
+}
+async function doRefreshActiveView() {
+  if (activeView === "edits") { editsSeq++; editsLoading = false; fullFileErrors.clear(); fileContentCache.clear(); await loadEdits(); }
+  else if (activeView === "wc") { if (wcDir && sessionId) { wcParsed.clear(); await scanWcSession(); } }
+  else if (activeView === "file" && fileSelPath) { fileContentCache.delete(fileSelPath); selectFileView(fileSelPath); await Promise.resolve(); }
+}
+// 缓存上限：超出时淘汰最旧的键（Map 迭代按插入序）
+function capMapSize(m: Map<unknown, unknown>, max: number, keepKey?: unknown) {
+  while (m.size > max) {
+    let oldestKey: unknown;
+    let found = false;
+    for (const k of m.keys()) { if (k !== keepKey) { oldestKey = k; found = true; break; } }
+    if (!found) break;
+    m.delete(oldestKey);
+  }
 }
 // ---------- 文件查看视图（工程外文件：Everything 检索 + 全文渲染；全局工具，不随会话隔离） ----------
 let fileWrap!: HTMLElement;
@@ -1416,37 +1831,52 @@ let fileText: string | null = null;
 let fileBinary = false;
 let fileTruncated = false;
 let fileLoading = false;
-let fileSeq = 0;
+let fileSeq = 0; // 文件读取专用序号
+let fileSearchSeq = 0; // 检索专用序号（与读取分离：检索在途点文件不打断检索、反之亦然）
 let fileSearchTimer: ReturnType<typeof setTimeout> | null = null;
 const fileContentCache = new Map<string, { text: string; truncated: boolean; binary: boolean }>();
 let fullFilePending = new Set<string>();
+const fullFileErrors = new Map<string, string>(); // 全文读取失败缓存（避免不存在的文件每次重绘反复请求）
 // 全文模式变更定位导航的状态（由 renderFullFileInto 填充，paintDetail 挂载导航控件）
-const fullNav: { els: HTMLElement[]; scroller: HTMLElement | null; idx: number } = { els: [], scroller: null, idx: -1 };
+const fullNav: { els: HTMLElement[]; scroller: HTMLElement | null; idx: number; autoJumped: boolean } = { els: [], scroller: null, idx: -1, autoJumped: false };
 function scrollParentOf(el: HTMLElement): HTMLElement | null {
+  // 优先取"真正在滚"的祖先（scrollHeight > clientHeight），避免抓到 overflow:auto
+  // 但高度随内容增长、实际不滚的中间容器
   let cur: HTMLElement | null = el;
+  let firstAuto: HTMLElement | null = null;
   for (let i = 0; cur && i < 8; i++, cur = cur.parentElement) {
     const oy = getComputedStyle(cur).overflowY;
-    if (oy === "auto" || oy === "scroll") return cur;
+    if (oy === "auto" || oy === "scroll") {
+      if (cur.scrollHeight > cur.clientHeight + 2) return cur;
+      if (!firstAuto) firstAuto = cur;
+    }
   }
-  return null;
+  return firstAuto;
+}
+// 界面缩放下 rect 是视觉坐标、scrollTop 是内容坐标：换算需除以 zoom
+function contentTopDelta(sc: HTMLElement, el: HTMLElement): number {
+  const sr = sc.getBoundingClientRect();
+  const er = el.getBoundingClientRect();
+  const zoom = parseFloat(getComputedStyle(document.body).zoom || "1") || 1;
+  return ((er.top - sr.top) - sr.height * 0.35) / zoom;
 }
 function mountFullNav(bar: HTMLElement) {
   const old = bar.querySelector(".svc-fullnav-inline");
   if (old) old.remove();
   if (!prefs.full || fullNav.els.length === 0) return;
+  const fresh = fullNav.idx === -1 && !fullNav.autoJumped; // 必须在哨兵被覆写前判定
   let idx = Math.max(0, Math.min(fullNav.idx, fullNav.els.length - 1));
   fullNav.idx = idx;
   const pos = h("span", { style: "font-size:11px;color:var(--svc-mut);font-variant-numeric:tabular-nums;padding:0 4px;min-width:40px;text-align:center" }, (idx + 1) + " / " + fullNav.els.length);
   const jump = (delta: number) => {
+    if (fullNav.els.length === 0) return; // 空数组时取模成 NaN 会把 idx 写坏
     idx = (idx + delta + fullNav.els.length) % fullNav.els.length;
     fullNav.idx = idx;
     const el = fullNav.els[idx];
     const sc = fullNav.scroller;
     if (sc) {
       // 直接滚对应滚动容器（scrollIntoView 可能连带滚外层）；目标停在容器上 1/3 处
-      const sr = sc.getBoundingClientRect();
-      const er = el.getBoundingClientRect();
-      sc.scrollTo({ top: sc.scrollTop + (er.top - sr.top) - sr.height * 0.35, behavior: "smooth" });
+      sc.scrollTo({ top: sc.scrollTop + contentTopDelta(sc, el), behavior: "smooth" });
     } else {
       el.scrollIntoView({ block: "center", behavior: "smooth" });
     }
@@ -1456,6 +1886,16 @@ function mountFullNav(bar: HTMLElement) {
     window.setTimeout(() => el.classList.remove("svc-fulljump"), 900);
     pos.textContent = (idx + 1) + " / " + fullNav.els.length;
   };
+  // 首次渲染自动定位到首个变更块：就绪后模拟点一次导航（复用 jump 的滚动/缩放/闪烁全链路，不再维护第二套滚动逻辑）
+  if (fresh) {
+    fullNav.autoJumped = true;
+    fullNav.idx = 0; idx = 0;
+    pos.textContent = "1 / " + fullNav.els.length;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (!fullNav.scroller) return;
+      jump(0);
+    }));
+  }
   const btn = (label: string, delta: number, title: string) => h("button", { class: "svc-btn", type: "button", title, style: "padding:1px 8px;line-height:1.2;border:none", onClick: () => jump(delta) }, label);
   const pill = h("span", { class: "svc-fullnav-inline", style: "display:inline-flex;align-items:center;gap:2px;margin:0 6px;background:var(--svc-raised);border:1px solid var(--svc-line);border-radius:999px;padding:1px 4px" },
     btn("‹", -1, "上一处变更"),
@@ -1487,22 +1927,41 @@ function buildFullFileRows(file: File, text: string): Array<{ kind: "plain" | "c
   while (newNo <= lines.length) { rows.push({ kind: "plain", no: newNo, s: lines[newNo - 1] ?? "" }); newNo++; }
   return rows;
 }
-function renderFullFileInto(host: HTMLElement, file: File, abs: string, opts: { wrap: boolean; repaint: () => void }) {
+function renderFullFileInto(host: HTMLElement, file: File, abs: string, opts: { wrap: boolean; repaint: () => void; bare?: boolean; split?: boolean }) {
   const cached = fileContentCache.get(abs);
+  // 读取失败（文件不存在等）：缓存失败结果不再重试，回退差异视图 + 说明
+  if (!cached && fullFileErrors.has(abs)) {
+    host.appendChild(h("div", { class: "svc-file-note", style: "color:var(--svc-warn)" }, "⚠ 全文不可用：" + fullFileErrors.get(abs) + "。已回退为差异视图。"));
+    renderFileDiff(host, file, { split: opts.split !== false, wrap: opts.wrap, bare: opts.bare, mdPreview: false });
+    return;
+  }
   if (!cached) {
     if (!fullFilePending.has(abs)) {
       fullFilePending.add(abs);
       void svc<{ text?: string; binary?: boolean; truncated?: boolean; error?: string }>("/read", { path: abs }).then((r) => {
         fullFilePending.delete(abs);
-        if (!r.error && typeof r.text === "string") fileContentCache.set(abs, { text: r.text ?? "", truncated: !!r.truncated, binary: !!r.binary });
+        if (!r.error && typeof r.text === "string") { fileContentCache.set(abs, { text: r.text ?? "", truncated: !!r.truncated, binary: !!r.binary }); capMapSize(fileContentCache, 40, abs); }
+        else fullFileErrors.set(abs, String(r.error ?? "读取失败"));
         opts.repaint();
-      }, () => { fullFilePending.delete(abs); opts.repaint(); });
+      }, (e) => {
+        fullFilePending.delete(abs);
+        fullFileErrors.set(abs, String((e as Error)?.message ?? e));
+        opts.repaint();
+      });
     }
     host.appendChild(h("div", { class: "svc-file-note" }, "正在读取全文…（首次查看后进缓存）"));
     return;
   }
   if (cached.binary) { host.appendChild(h("div", { class: "svc-file-note" }, "二进制文件，无法全文对照。")); return; }
   const lang = langOf(file.path);
+  const stats = countChanges(file);
+  // 文件头与非全文模式同款（路径 + 增删统计 + 打开按钮），统一各模式标题显示
+  const head = h("div", { class: "svc-file-head" },
+    h("span", { class: "svc-path", title: file.path }, file.path),
+    stats.added || stats.deleted
+      ? h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + stats.added), h("span", { class: "svc-stat-del" }, "−" + stats.deleted))
+      : null,
+    ...openButtonsFor(abs));
   // 专用容器（不用 svc-fileview-body——堆叠模式下它会带 overflow 样式，抢占 sticky 的滚动参照导致导航贴不住）
   // 全文模式恒换行：没有横向滚动容器，不换行长行会被裁剪
   const body = h("div", { class: "svc-fullbody svc-wrap" });
@@ -1525,7 +1984,16 @@ function renderFullFileInto(host: HTMLElement, file: File, abs: string, opts: { 
   fullNav.els = changeEls;
   fullNav.scroller = scrollParentOf(host);
   fullNav.idx = Math.min(fullNav.idx, Math.max(0, changeEls.length - 1));
-  host.appendChild(body);
+  if (opts.bare) {
+    host.appendChild(body); // 主从模式：viewBar 已在宿主显示文件信息，只填内容
+  } else {
+    // 堆叠模式：与非全文模式同款卡片壳（svc-file 头 + 内容）；flex:none 防止作为
+    // flex 子项时被压扁（overflow:hidden 的子项自动最小高度=0，会被压到容器高并裁掉内容）
+    const section = h("section", { class: "svc-file svc-full-sec" });
+    section.appendChild(head);
+    section.appendChild(body);
+    host.appendChild(section);
+  }
 }
 // 最近查看的文件清单（新→旧，持久化为 /pref 的 JSON 串，按会话隔离——key 带 sessionId）：
 // 与检索结果合并渲染，免去重复找文件
@@ -1549,14 +2017,18 @@ function recordFileRecent(path: string) {
   fileRecents = [{ path, ts: Date.now() }, ...fileRecents.filter((r) => r.path !== path)].slice(0, FILE_RECENTS_MAX);
   void svc("/pref", { key: fileRecentsKey(), value: JSON.stringify(fileRecents) }).catch(() => {});
 }
+let fileRecentsSeq = 0;
 async function loadFileRecents() {
+  const seq = ++fileRecentsSeq; // 并发守卫：启动链与切会话并发时只认最新一次的结果
   fileRecents = [];
   try {
     const r = await svc<{ value?: unknown }>("/pref", { key: fileRecentsKey() });
+    if (seq !== fileRecentsSeq) return;
     fileRecents = parseRecents(r.value);
     if (fileRecents.length === 0) {
       // 迁移：旧版全局清单只认领一次到当前会话（各会话首载互不影响）
       const legacy = await svc<{ value?: unknown }>("/pref", { key: "fileRecents" });
+      if (seq !== fileRecentsSeq) return;
       const migrated = parseRecents(legacy.value);
       if (migrated.length > 0) {
         fileRecents = migrated;
@@ -1583,7 +2055,7 @@ function queueFileSearch() {
 }
 async function runFileSearch() {
   if (fileSearchTimer) { clearTimeout(fileSearchTimer); fileSearchTimer = null; }
-  const seq = ++fileSeq;
+  const seq = ++fileSearchSeq;
   const q = fileQuery.trim();
   if (!q) {
     fileState = "idle"; fileResults = null; fileError = null; fileEverythingDown = false;
@@ -1594,7 +2066,7 @@ async function runFileSearch() {
   paintFileResults();
   const r = await svc<{ ok?: boolean; state?: string; direct?: { path: string; size: number; mtime: number }; results?: Array<{ path: string; size: number; mtime: number }>; error?: string }>("/find", { query: q, limit: 50 })
     .catch((e) => ({ error: String((e as Error)?.message ?? e) }));
-  if (seq !== fileSeq) return;
+  if (seq !== fileSearchSeq) return;
   if (r.state === "everything-down") { fileEverythingDown = true; fileState = "ready"; fileResults = null; paintFileResults(); return; }
   if ((r as any).error) { fileError = (r as any).error; fileState = "ready"; fileResults = null; paintFileResults(); return; }
   fileError = null; fileEverythingDown = false; fileState = "ready";
@@ -1622,6 +2094,7 @@ function selectFileView(path: string, force = false) {
     if (r.error) { fileReadError = r.error; paintFileRight(); return; }
     fileText = r.text ?? ""; fileBinary = !!r.binary; fileTruncated = !!r.truncated;
     fileContentCache.set(path, { text: fileText, truncated: fileTruncated, binary: fileBinary });
+    capMapSize(fileContentCache, 40, path);
     paintFileRight();
   }, (e) => {
     if (seq !== fileSeq || fileSelPath !== path) return;
@@ -1646,7 +2119,7 @@ function paintFileLeft() {
 function paintFileResults() {
   const body = fileLeft.querySelector(".svc-panel-body") as HTMLElement | null;
   if (!body) { paintFileLeft(); return; }
-  const keep = body.scrollTop;
+  const keep = takeBodyKeep(body);
   clear(body);
   const q = fileQuery.trim();
   const ql = q.toLowerCase();
@@ -1757,7 +2230,9 @@ function buildChrome() {
   headerDirEl.appendChild(h("span", { class: "svc-header-dir-label" }, "工作区"));
   headerDirEl.appendChild(h("span", { class: "svc-header-dir-val" }, dir ?? "（无工程目录）"));
   header.appendChild(headerDirEl);
-  header.appendChild(h("button", { class: "svc-btn", type: "button", title: "刷新当前视图", style: "display:inline-flex;align-items:center;gap:5px;padding:4px 10px", onClick: () => refreshActiveView() }, refreshIcon(), "刷新"));
+  header.appendChild(h("button", { class: "svc-btn", type: "button", title: "设置（字体/缩放/默认偏好）", style: "display:inline-flex;align-items:center;gap:5px;padding:4px 10px", onClick: toggleSettings }, gearIcon(), "设置"));
+  refreshBtnEl = h("button", { class: "svc-btn", type: "button", title: "刷新当前视图", style: "display:inline-flex;align-items:center;gap:5px;padding:4px 10px", onClick: () => refreshActiveView() }, refreshIcon(), (refreshLabelEl = h("span", null, "刷新")));
+  header.appendChild(refreshBtnEl);
   root.appendChild(header);
 
   // edits page: left card | splitter | right card（路径与刷新已上移到共享头部）
@@ -1783,7 +2258,12 @@ function buildChrome() {
   fBody.appendChild(fileLeft); fBody.appendChild(makeSplitter(fBody)); fBody.appendChild(fileRight);
   fileWrap.appendChild(fBody);
 
-  root.appendChild(editsWrap); root.appendChild(wcWrap); root.appendChild(fileWrap);
+  // settings page: full-width pane（字体/缩放/默认偏好）
+  settingsWrap = h("div", { class: "svc-page", style: "display:none" });
+  settingsBody = h("div", { class: "svc-settings", style: "flex:1;min-height:0;overflow:auto;padding:4px 2px" });
+  settingsWrap.appendChild(settingsBody);
+
+  root.appendChild(editsWrap); root.appendChild(wcWrap); root.appendChild(fileWrap); root.appendChild(settingsWrap);
   applyWidths();
   void loadPrefs();
   if (!editsPollTimer) editsPollTimer = setInterval(pollEdits, 5000);
@@ -1795,14 +2275,16 @@ function buildChrome() {
   });
 }
 
-function showView(view: "edits" | "wc" | "file") {
+function showView(view: "edits" | "wc" | "file" | "settings") {
   activeView = view;
-  tabs?.update({ activeId: view });
+  if (view !== "settings") tabs?.update({ activeId: view });
   editsWrap.style.display = view === "edits" ? "" : "none";
   wcWrap.style.display = view === "wc" ? "" : "none";
   fileWrap.style.display = view === "file" ? "" : "none";
+  settingsWrap.style.display = view === "settings" ? "" : "none";
   if (editsLayoutSeg) editsLayoutSeg.style.display = view === "edits" ? "" : "none";
-  if (view === "edits") {
+  if (view === "settings") buildSettingsInto(settingsBody);
+  else if (view === "edits") {
     paintEditsLeft(); paintEditsRight();
     // 会话恢复到工作副本页签时 edits 数据未加载：切回来时补拉
     if (editsEntries === null && !editsLoading && sessionId) loadEdits();
@@ -1817,18 +2299,43 @@ function showView(view: "edits" | "wc" | "file") {
   }
 }
 
-// 宿主下发的字体栈（Manrope/JetBrains Mono 等）不含中文字形，栈尾的泛型族
-// （sans-serif/monospace）覆盖所有字符，中文逐字回退落到 Chromium 逐脚本默认
-// 字体（中文 Windows=宋体）——追加在泛型之后的字体永远不会生效。这里在泛型
-// 之前插入中文字体，让中文确定性地落到微软雅黑。
+// ---------- 字体/缩放设置：默认跟随宿主主题，可在设置页覆盖（/pref 持久化） ----------
+let themeSans = "";
+let themeMono = "";
+let uiFontOverride = "";
+let codeFontOverride = "";
+let uiZoom = 100;
+const CJK_FONT = '"Microsoft YaHei"';
+
+// 字体栈规范化：补泛型族尾 + 在泛型前插入中文字体（栈里已有中文字形字体则不插）
+function normalizeFontStack(stack: string, generic: "sans-serif" | "monospace"): string {
+  let s = stack.trim().replace(/,\s*$/, "");
+  if (!s) return generic;
+  if (!/(sans-serif|monospace|system-ui)\s*$/i.test(s)) s += ", " + generic;
+  const hasCjk = /YaHei|雅黑|SimHei|SimSun|KaiTi|FangSong|黑体|宋体|楷体|仿宋|Noto Sans SC|Noto Serif SC|Source Han|思源|WenQuanYi|PingFang/i.test(s);
+  if (!hasCjk) {
+    const m = s.match(/,\s*[^,]*(?:sans-serif|monospace|system-ui)\s*$/i);
+    if (m) s = s.slice(0, m.index) + ", " + CJK_FONT + s.slice(m.index);
+    else s += ", " + CJK_FONT;
+  }
+  return s;
+}
+function applyFonts() {
+  const el = document.documentElement;
+  const sansBase = uiFontOverride || themeSans || "-apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui";
+  // Chamber 的等宽栈对非 mac 机器缺少西文回退（JetBrains Mono 未装即漏到泛型），跟随模式补 Cascadia/Consolas
+  const monoBase = codeFontOverride || (themeMono ? themeMono.replace(/,\s*monospace\s*$/i, ', "Cascadia Mono", Consolas, monospace') : "Consolas, Menlo");
+  el.style.fontFamily = normalizeFontStack(sansBase, "sans-serif");
+  el.style.setProperty("--svc-mono", normalizeFontStack(monoBase, "monospace"));
+}
+function applyZoom() { document.body.style.zoom = String(uiZoom / 100); }
 function applyCjkFontFallback(ctx: AnyRecord) {
   try {
     const t = (ctx.theme as AnyRecord | null)?.tokens as AnyRecord | null;
-    const sans = typeof t?.font === "string" ? t.font.trim() : "";
-    const mono = typeof t?.mono === "string" ? t.mono.trim() : "";
-    const el = document.documentElement;
-    if (sans) el.style.fontFamily = sans.replace(/,\s*(?:system-ui|sans-serif)\s*$/i, ', "Microsoft YaHei", system-ui, sans-serif');
-    if (mono) el.style.setProperty("--svc-mono", mono.replace(/,\s*monospace\s*$/i, ', "Cascadia Mono", Consolas, "Microsoft YaHei", monospace'));
+    themeSans = typeof t?.font === "string" && t.font.trim() ? t.font.trim() : themeSans;
+    themeMono = typeof t?.mono === "string" && t.mono.trim() ? t.mono.trim() : themeMono;
+    applyFonts();
+    applyZoom();
   } catch {}
 }
 
@@ -1849,6 +2356,7 @@ host.onReady((ctx: AnyRecord) => {
   const item = ctx.item as AnyRecord | null;
   if (item && (item.kind === "file" || item.kind === "diff") && typeof item.path === "string") {
   if (!mounted) { buildChrome(); mounted = true; }
+  else if (contextChanged) switchSessionContext(prevSid); // 动作入口切会话同样要走公共清理（否则旧会话数据串进新会话缓存）
     let p = item.path;
     if (!/^[A-Za-z]:[\\/]/.test(p) && dir) p = dir.replace(/[\\/]+$/, "") + "\\" + p.replace(/\//g, "\\").replace(/^[\\/]+/, "");
     if (dir) { wcDir = dir; }
@@ -1864,13 +2372,24 @@ host.onReady((ctx: AnyRecord) => {
     if (restoredView === "edits") loadEdits();
     return;
   }
-  // context switch: reset data, keep the user's current view
-  saveEditsViewState(prevSid);       // 切走前保存本会话的视图状态（页签/选中/滚动/过滤）
-  const restoredView = applyEditsViewState(sessionId); // 切回时恢复目标会话的视图状态
-  editsEntries = null; editsParsed.clear(); editsSeq++; editsLoading = false;
-  resetWcData();
-  wcDir = dir;
-  void loadFileRecents().then(() => { if (activeView === "file") paintFileResults(); }); // 最近清单按会话隔离：切会话重载
+  const restoredView = switchSessionContext(prevSid);
   showView(restoredView);            // 恢复该会话离开时所在的页签
   if (restoredView === "edits") loadEdits();
 });
+
+// 切会话的公共清理（普通切换与动作入口共用）：保存旧会话视图状态 → 恢复新会话视图状态 →
+// 失效在途请求 → 上缓存/清数据 → 重载最近清单。缺任何一步都会跨会话串台
+// （在途 loadEdits 落地写错缓存、wcEntries 残留、最近清单写错会话键）
+function switchSessionContext(prevSid: string | null): "edits" | "wc" | "file" {
+  saveEditsViewState(prevSid);       // 切走前保存本会话的视图状态（页签/选中/滚动/过滤）
+  const restoredView = applyEditsViewState(sessionId); // 切回时恢复目标会话的视图状态
+  editsSeq++; // 使旧会话的在途请求失效，防止其落地污染新会话视图
+  const cachedEdits = sessionId ? sessionEditsCache.get(sessionId) : undefined;
+  editsEntries = cachedEdits ? cachedEdits.edits : null;
+  editsParsed = cachedEdits ? cachedEdits.parsed : new Map();
+  editsLoading = false;
+  resetWcData();
+  wcDir = dir;
+  void loadFileRecents().then(() => { if (activeView === "file") paintFileResults(); }); // 最近清单按会话隔离：切会话重载
+  return restoredView;
+}

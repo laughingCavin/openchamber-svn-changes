@@ -196,6 +196,9 @@
 
       /* diff */
       .svc-file { border: 1px solid var(--svc-line); border-radius: 8px; overflow: hidden; }
+      /* 全文模式卡片壳：flex 子项禁压缩（overflow:hidden 子项自动最小高度=0，会被压扁裁内容）；
+         overflow 放开为 visible，让内部 sticky 文件头恢复固定（否则头跟着内容滚出视野） */
+      .svc-full-sec { flex: none; overflow: visible; }
       /* 按文件回放的轮次块：轮次头与其 diff 内容拼为一体 */
       .svc-round > .svc-file { border-top: none; border-radius: 0 0 8px 8px; }
       .svc-round > .svc-file-head { border-radius: 8px 8px 0 0; }
@@ -219,6 +222,11 @@
       /* 全文 diff 视图：未变更区域的行号淡显，突出变更行 */
       .svc-no-plain { opacity: .55; }
       /* 全文视图的变更定位导航：绝对定位钉在详情面板右上（不随内容滚动） */
+      .svc-set-title { font-size: 13px; font-weight: 700; margin-bottom: 14px; }
+      .svc-set-block { border: 1px solid var(--svc-line); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; background: color-mix(in srgb, currentColor 2%, transparent); }
+      .svc-set-label { font-size: 12px; font-weight: 650; margin-bottom: 8px; }
+      .svc-set-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      .svc-set-hint { font-size: 11px; color: var(--svc-mut); margin-top: 6px; line-height: 1.5; }
       .svc-fullnav-abs { position: absolute; top: 6px; right: 10px; z-index: 8; }
       .svc-fullnav { pointer-events: auto; display: inline-flex; align-items: center; gap: 2px; background: var(--svc-raised); border: 1px solid var(--svc-line); border-radius: 999px; padding: 2px 6px; box-shadow: 0 1px 5px color-mix(in srgb, black 20%, transparent); }
       .svc-fullnav-btn { padding: 1px 8px; line-height: 1.2; border: none; }

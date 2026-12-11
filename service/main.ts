@@ -1,29 +1,44 @@
 // service/main.ts — svn-changes extension service.
 // Runs svn status/diff for the working-copy lens and serves the AI-edit
 // journal written by plugin/index.js (opencode tool.execute.after recorder).
-// Only `svn` is ever spawned; every request needs the bearer token.
+// Spawned programs are limited to `svn`, `reg` (font enumeration),
+// `rundll32`/`open`/`xdg-open` (/open) and `es.exe` (/find);
+// every request needs the bearer token.
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 const token = process.env.OPENCHAMBER_SERVICE_TOKEN ?? "";
+if (!token) {
+  // 空 token 时鉴权比较对象退化为公开常量 "Bearer "，行为取决于 HTTP 解析器是否
+  // 保留头部尾空白（保留=本机任意进程可全开，裁掉=谁都进不来）——不确定即拒绝启动
+  process.stderr.write("[svn-changes] OPENCHAMBER_SERVICE_TOKEN 未设置，服务拒绝启动\n");
+  process.exit(1);
+}
 const MAX_OUTPUT = 400_000; // cap svn diff payload sent to the panel
 const TIMEOUT_MS = 120_000; // svn on huge trees can be slow; hard stop here
 const EDIT_STORE = join(homedir(), ".openchamber-svn-changes", "edits");
 
 type SvnResult = { code: number; out: string; err: string; truncated: boolean };
 
-function decodeBuf(b: Buffer): string {
+function decodeBuf(b: Buffer, cut = false): string {
+  const strictUtf8 = (x: Buffer) => new TextDecoder("utf-8", { fatal: true }).decode(x);
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(b);
-  } catch {
-    try {
-      return new TextDecoder("gbk").decode(b);
-    } catch {
-      return b.toString("latin1");
+    return strictUtf8(b);
+  } catch {}
+  if (cut) {
+    // 截断按字节切，切点可能落在多字节字符中间：先回退尾部最多 3 字节再严格解码，
+    // 只有非截断也非法才按 GBK 回退——否则 >400KB 的 UTF-8 中文文件整篇变乱码
+    for (let back = 1; back <= 3 && back < b.length; back++) {
+      try { return strictUtf8(b.subarray(0, b.length - back)); } catch {}
     }
+  }
+  try {
+    return new TextDecoder("gbk").decode(b);
+  } catch {
+    return b.toString("latin1");
   }
 }
 
@@ -32,6 +47,7 @@ function runProgram(program: string, args: string[], cwd: string): Promise<SvnRe
     let out = Buffer.alloc(0);
     let err = Buffer.alloc(0);
     let truncated = false;
+    let errCut = false;
     let child;
     try {
       child = spawn(program, args, { cwd, windowsHide: true });
@@ -60,6 +76,7 @@ function runProgram(program: string, args: string[], cwd: string): Promise<SvnRe
     });
     child.stderr.on("data", (d: Buffer) => {
       if (err.length < 20_000) err = Buffer.concat([err, d]);
+      else errCut = true;
     });
     child.on("error", (e) => {
       clearTimeout(timer);
@@ -67,7 +84,7 @@ function runProgram(program: string, args: string[], cwd: string): Promise<SvnRe
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ code: code ?? -1, out: decodeBuf(out), err: decodeBuf(err), truncated });
+      resolve({ code: code ?? -1, out: decodeBuf(out, truncated), err: decodeBuf(err, errCut), truncated });
     });
   });
 }
@@ -116,22 +133,59 @@ function parseStatusXml(xml: string): { entries: Array<{ path: string; item: str
 // requested session's file plus those of ALL its descendant subagent sessions
 // (children, grandchildren, ...), so a conversation sees everything its own
 // subagent tree did — and nothing from any other conversation.
-function readSessionEdits(sessionId: string): Array<Record<string, unknown>> {
-  // 每个 journal 首行 head 携带 sessionId/parentId（容忍首行 BOM——早期版本写入过）
+// journal 逐文件解析缓存（mtime+size 键控）：追加写的活动文件才重读，其余全部命中缓存。
+// 这让 /session-edits 在反复切换/轮询时只做 stat 比对，不再每请求全量重读几 MB 的 journal
+const journalFileCache = new Map<string, { mtimeMs: number; size: number; head: { sid: string; parent: string | null } | null; entries: Array<Record<string, unknown>> }>();
+
+function readJournalFile(f: string): { head: { sid: string; parent: string | null } | null; entries: Array<Record<string, unknown>> } | null {
+  const full = join(EDIT_STORE, f);
+  let st;
+  try { st = statSync(full); } catch { journalFileCache.delete(f); return null; }
+  const cached = journalFileCache.get(f);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
+  let head: { sid: string; parent: string | null } | null = null;
+  const entries: Array<Record<string, unknown>> = [];
+  const seenPerFile = new Set<string>();
+  let readOk = false;
+  try {
+    for (const line of readFileSync(full, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const e = JSON.parse(line.replace(/^\uFEFF/, "")) as Record<string, unknown>;
+        if (!head) {
+          const sid = typeof e.sessionId === "string" ? e.sessionId : "";
+          const parent = typeof e.parentId === "string" && e.parentId ? e.parentId : null;
+          head = sid ? { sid, parent } : null;
+        } else if (!head.parent) {
+          // head 行取 parentId 偶发失败（插件吞错写 null）时用后续记录补齐，否则该子代理永远归并不进主会话
+          const parent = typeof e.parentId === "string" && e.parentId ? e.parentId : null;
+          if (parent) head = { sid: head.sid, parent };
+        }
+        // 文件内按 callId 去重（插件可能双装载双写）；跨文件 callId 天然不同
+        const key = typeof e.callId === "string" && e.callId ? `c:${e.callId}` : `r:${entries.length}`;
+        if (seenPerFile.has(key)) continue;
+        seenPerFile.add(key);
+        entries.push(e);
+      } catch {}
+    }
+    readOk = true;
+  } catch {}
+  // 读失败（EBUSY/EACCES 等）不缓存空结果——否则该会话会一直显示空清单直到文件再变化
+  if (!readOk) { journalFileCache.delete(f); return null; }
+  const v = { mtimeMs: st.mtimeMs, size: st.size, head, entries };
+  journalFileCache.set(f, v);
+  return v;
+}
+
+function readSessionEdits(sessionId: string): { edits: Array<Record<string, unknown>>; fingerprint: string } {
   const heads = new Map<string, { sid: string; parent: string | null }>(); // file -> ids
   if (existsSync(EDIT_STORE)) {
-    for (const f of readdirSync(EDIT_STORE)) {
+    let names: string[] = [];
+    try { names = readdirSync(EDIT_STORE); } catch { names = []; }
+    for (const f of names) {
       if (!f.endsWith(".jsonl")) continue;
-      try {
-        const firstLine = readFileSync(join(EDIT_STORE, f), "utf8")
-          .split("\n")
-          .find((l) => l.trim());
-        if (!firstLine) continue;
-        const head = JSON.parse(firstLine.replace(/^\uFEFF/, "")) as Record<string, unknown>;
-        const sid = typeof head.sessionId === "string" ? head.sessionId : "";
-        const parent = typeof head.parentId === "string" && head.parentId ? head.parentId : null;
-        if (sid) heads.set(f, { sid, parent });
-      } catch {}
+      const parsed = readJournalFile(f);
+      if (parsed?.head) heads.set(f, parsed.head);
     }
   }
   // 逐层展开后代：子代理的子代理也归并进主会话视图
@@ -143,31 +197,95 @@ function readSessionEdits(sessionId: string): Array<Record<string, unknown>> {
       if (parent && wanted.has(parent) && !wanted.has(sid)) { wanted.add(sid); changed = true; }
     }
   }
+  // 指纹只覆盖本会话家族（+自身兜底文件）：其他会话/后台子代理写自己的 journal
+  // 不应触发当前会话的全量重传（全库指纹在多会话并行时永远命中不了）
+  const selfFile = `${String(sessionId).replace(/[^A-Za-z0-9._-]/g, "_")}.jsonl`;
+  const statList: Array<[string, number, number]> = [];
+  for (const [f, info] of heads) {
+    if (!wanted.has(info.sid)) continue;
+    try {
+      const st = statSync(join(EDIT_STORE, f));
+      statList.push([f, st.mtimeMs, st.size]);
+    } catch { continue; }
+  }
+  if (!statList.some(([f]) => f === selfFile)) {
+    try {
+      const st = statSync(join(EDIT_STORE, selfFile));
+      statList.push([selfFile, st.mtimeMs, st.size]);
+    } catch {}
+  }
+  statList.sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  const fingerprint = JSON.stringify(statList);
   const out: Array<Record<string, unknown>> = [];
   const seen = new Set<string>();
   const readOne = (f: string) => {
-    const full = join(EDIT_STORE, f);
-    if (!existsSync(full)) return;
-    for (const line of readFileSync(full, "utf8").split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        const e = JSON.parse(line.replace(/^\uFEFF/, "")) as Record<string, unknown>;
-        // The plugin can be loaded twice (config dir copy + host-managed
-        // injection); dedupe on the tool-call id so calls never show twice.
-        const key = typeof e.callId === "string" && e.callId ? `c:${e.callId}` : `r:${f}:${out.length}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push(e);
-      } catch {}
+    const parsed = readJournalFile(f);
+    if (!parsed) return;
+    for (const e of parsed.entries) {
+      const key = typeof e.callId === "string" && e.callId ? `c:${e.callId}` : `r:${f}:${out.length}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(e);
     }
   };
   for (const [f, info] of heads) {
     if (wanted.has(info.sid)) readOne(f);
   }
   // 兜底：自身文件 head 解析失败也要读（保证主会话记录不丢）
-  readOne(`${String(sessionId).replace(/[^A-Za-z0-9._-]/g, "_")}.jsonl`);
+  readOne(selfFile);
   out.sort((a, b) => Number(b.ts ?? 0) - Number(a.ts ?? 0));
-  return out.slice(0, 200); // newest first, last 200 calls
+  return { edits: out.slice(0, 200), fingerprint }; // newest first, last 200 calls
+}
+
+// 本机已安装字体族（注册表枚举，进程内缓存；供设置页下拉选择）
+// 注意：这组函数必须在 route 之外——放 route 内每次请求重建，缓存永不命中（审计 B6）
+let fontsCache: string[] | null = null;
+const cleanFontName = (name: string): string | null => {
+  if (!name) return null;
+  let f = name.replace(/\s*\((TrueType|TrueTypeVision|OpenType|Type1|All|Catalog|VGA res)[^)]*\)\s*$/i, "").trim();
+  // & 连接的组合注册名拆成多个族全保留（如 Microsoft YaHei & Microsoft YaHei UI）
+  const parts = f.split(" & ").map((s) => s.trim()).filter((s) => s.length > 0);
+  const fams: string[] = [];
+  for (const base of parts) {
+    // 剥样式后缀；Semilight 与 (VGA res) 同为注册名常见尾部词
+    const g = base.replace(/\s+(Bold Italic|Light Italic|Bold|Italic|Regular|Light|SemiBold|Semilight|Black|Thin|Medium|ExtraBold|ExtraLight|Demibold|Condensed)\s*$/i, "").trim();
+    fams.push(g || base);
+  }
+  const out = fams.filter((s) => s.length > 0 && !/^HKEY_/i.test(s));
+  return out.length > 0 ? out.join(" & ") : null;
+};
+const queryFonts = (key: string): Promise<string[]> => new Promise((resolve) => {
+  // 直接 spawn reg.exe（不经 cmd）：node 传含引号/反斜杠参数给 cmd 会转义打烂键名。
+  // 重定向输出编码 = ANSI 代码页（中文系统即 GBK），用全 ICU 的 TextDecoder('gbk') 解码
+  const child = spawn("reg", ["query", key], { windowsHide: true });
+  const chunks: Buffer[] = [];
+  child.stdout!.on("data", (d: Buffer) => { chunks.push(d); });
+  child.on("error", () => resolve([]));
+  child.on("close", (code) => {
+    let out: string;
+    try { out = new TextDecoder("gbk").decode(Buffer.concat(chunks)); } catch { out = Buffer.concat(chunks).toString("latin1"); }
+    resolve(code === 0 ? out.split(/\r?\n/)
+      .filter((l) => !/^HKEY_/i.test(l.trim())) // reg 输出首行是键路径本身，不是字体族
+      .map((l) => l.replace(/\s*REG_(EXPAND_)?SZ\s*.*$/, "").trim())
+      .filter((l) => l.length > 0) : []);
+  });
+});
+async function installedFontFamilies(): Promise<string[]> {
+  if (fontsCache) return fontsCache;
+  const raw: string[] = [];
+  if (process.platform === "win32") {
+    raw.push(...await queryFonts("HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"));
+    raw.push(...await queryFonts("HKCU\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"));
+  }
+  const fam = new Set<string>();
+  for (const name of raw) {
+    const f = cleanFontName(name);
+    if (f) {
+      for (const one of f.split(" & ")) fam.add(one);
+    }
+  }
+  fontsCache = Array.from(fam).sort((a, b) => a.localeCompare(b, "zh"));
+  return fontsCache;
 }
 
 const route = async (method: string, path: string, body: string): Promise<Record<string, unknown> | null> => {
@@ -204,7 +322,7 @@ const route = async (method: string, path: string, body: string): Promise<Record
       let truncated = false;
       let firstErr = "";
       for (const batch of batches) {
-        const r = await runSvn(["status", "--xml", "--non-interactive", ...batch], directory);
+        const r = await runSvn(["status", "--xml", "--non-interactive", "--", ...batch], directory);
         if (r.code !== 0 && r.out.length === 0) { if (!firstErr) firstErr = r.err || `svn exited with ${r.code}`; continue; }
         const parsed = parseStatusXml(r.out);
         entries.push(...parsed.entries);
@@ -226,7 +344,7 @@ const route = async (method: string, path: string, body: string): Promise<Record
         ...(input.depth === "immediates" ? ["--depth", "immediates"] : []),
       ];
     } else {
-      args = ["diff", "--internal-diff", "--non-interactive", ...(file ? [file] : [])];
+      args = ["diff", "--internal-diff", "--non-interactive", ...(file ? ["--", file] : [])];
     }
     const t0 = Date.now();
     const r = await runSvn(args, directory);
@@ -252,7 +370,12 @@ const route = async (method: string, path: string, body: string): Promise<Record
     }
     const sessionId = String(input.sessionId ?? "");
     if (!sessionId) return { error: "sessionId required" };
-    return { sessionId, edits: readSessionEdits(sessionId) };
+    const { edits, fingerprint } = readSessionEdits(sessionId);
+    // 指纹命中（面板传上次的 fingerprint）：journal 无变化，跳过几 MB 载荷传输
+    if (typeof input.fingerprint === "string" && input.fingerprint === fingerprint) {
+      return { unchanged: true, fingerprint, edits: [] };
+    }
+    return { sessionId, edits, fingerprint };
   }
 
   if (method === "POST" && path === "/tags") {
@@ -331,6 +454,14 @@ const route = async (method: string, path: string, body: string): Promise<Record
     return { ok: true };
   }
 
+  if (method === "POST" && path === "/fonts") {
+    try {
+      return { fonts: await installedFontFamilies() };
+    } catch (e) {
+      return { fonts: [], error: String((e as Error)?.message ?? e) };
+    }
+  }
+
   // 用系统默认应用打开文件（宿主未向扩展面板暴露该能力）。
   // 只接受绝对路径且文件必须存在；平台分派：win=rundll32，mac=open，linux=xdg-open。
   if (method === "POST" && path === "/open") {
@@ -338,7 +469,16 @@ const route = async (method: string, path: string, body: string): Promise<Record
       const input = body ? JSON.parse(body) as { path?: unknown } : {};
       const p = typeof input.path === "string" ? input.path.replace(/\//g, "\\") : "";
       if (!isAbsolutePath(p)) return { error: "不是绝对路径：" + p };
-      if (!existsSync(p)) return { error: "文件不存在：" + p };
+      // UNC/网络路径拒绝：ShellExecute 会触发外连 SMB（防提示注入诱导外连）
+      if (p.startsWith("\\\\")) return { error: "不支持 UNC/网络路径：" + p };
+      let info;
+      try { info = statSync(p); } catch { return { error: "文件不存在：" + p }; }
+      if (!info.isFile()) return { error: "不是文件：" + p };
+      // 可执行/脚本类一律拒绝（rundll32 FileProtocolHandler 等价 ShellExecute，会直接执行；
+      // AI 可被诱导落一个伪装成文本的脚本，用户以为是普通文件点开即执行）
+      if (/\.(exe|bat|cmd|com|msi|msp|mst|scr|pif|lnk|url|scf|hta|vbs|vbe|js|jse|wsf|wsh|ps1|psm1|psd1|cpl|reg|inf|gadget|jar|jnlp|application|diagcab)$/i.test(p)) {
+        return { error: "出于安全考虑不打开可执行/脚本类文件：" + p };
+      }
       let child: ReturnType<typeof spawn>;
       if (process.platform === "darwin") {
         child = spawn("open", [p], { windowsHide: true, detached: true, stdio: "ignore" });
@@ -382,13 +522,15 @@ const route = async (method: string, path: string, body: string): Promise<Record
         process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "Everything", "es.exe") : "",
         "C:\\Tools\\everything\\es.exe",
       ].filter((p) => p.length > 0);
-      const exportFile = join(tmpdir(), `svn-changes-find-${Date.now()}.txt`);
-      const esArgs = ["-n", String(limit), "-export-txt", exportFile, ...query.split(/\s+/)];
+      const exportFile = join(tmpdir(), `svn-changes-find-${Date.now()}-${process.pid}.txt`);
+      const tokens = query.split(/\s+/).filter(Boolean);
+      // es.exe 把 `-` 开头的词当自己的选项（-export-txt/-n 0 会被真实执行）——检索词禁带选项
+      if (tokens.some((t) => t.startsWith("-"))) return { ok: false, error: "检索词不能包含以 - 开头的片段（会被 es.exe 当作选项）" };
+      const esArgs = ["-n", String(limit), "-export-txt", exportFile, ...tokens];
       let r: SvnResult | null = null;
-      let esMissing = false;
       for (const candidate of esCandidates) {
         const one = await runProgram(candidate, esArgs, homedir());
-        if (one.code === -1 && /enoent/i.test(one.err)) continue; // 该候选路径不存在，试下一个
+        if (one.code === -1) continue; // spawn 级失败（不存在/无执行权限），试下一个候选
         r = one;
         break;
       }
@@ -435,14 +577,25 @@ const route = async (method: string, path: string, body: string): Promise<Record
       const info = statSync(p);
       if (!info.isFile()) return { error: "不是文件：" + p };
       const MAX_READ = 400_000;
-      const buf = readFileSync(p);
-      const truncated = buf.length > MAX_READ;
-      const data = truncated ? buf.subarray(0, MAX_READ) : buf;
+      // 只读前 400KB（整读大文件会拖住请求并制造内存尖峰，400KB 护栏没守住读取成本）；
+      // 多读 3 字节给截断尾部回退用（切点可能落在多字节字符中间）
+      const truncated = info.size > MAX_READ;
+      const buf = Buffer.alloc(truncated ? MAX_READ + 3 : info.size);
+      const fd = openSync(p, "r");
+      let data: Buffer;
+      try {
+        data = buf.subarray(0, readSync(fd, buf, 0, buf.length, 0));
+      } finally {
+        closeSync(fd);
+      }
       const binary = data.includes(0);
-      const text = binary ? "" : decodeBuf(data);
+      const text = binary ? "" : decodeBuf(data, truncated);
       return { path: p, text, binary, truncated, size: info.size };
     } catch (e) {
-      return { error: String((e as Error)?.message ?? e) };
+      const msg = String((e as Error)?.message ?? e);
+      // 文件不存在是最常见场景（journal 里的历史文件可能已被清理），给友好文案
+      if (/ENOENT|no such file/i.test(msg)) return { error: "文件不存在（可能已被删除或清理）", notFound: true };
+      return { error: msg.slice(0, 300) };
     }
   }
 
@@ -455,16 +608,29 @@ http
       res.writeHead(401).end();
       return;
     }
-    const path = new URL(req.url ?? "/", "http://x").pathname;
+    let path: string;
+    try {
+      path = new URL(req.url ?? "/", "http://x").pathname;
+    } catch {
+      res.writeHead(400).end(); // 畸形请求行：new URL 会同步抛，不接住进程直接崩
+      return;
+    }
     if (path === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" }).end('{"ok":true}');
       return;
     }
     let body = "";
-    req.on("data", (chunk) => {
+    let tooBig = false;
+    req.setEncoding("utf8"); // 逐块字符串解码会把跨块的多字节字符切成 U+FFFD（中文标签/检索词）
+    req.on("data", (chunk: string) => {
       body += chunk;
+      if (body.length > 2_000_000) tooBig = true; // 请求体上限 2MB
     });
     req.on("end", () => {
+      if (tooBig) {
+        res.writeHead(413, { "Content-Type": "application/json" }).end('{"error":"请求体过大"}');
+        return;
+      }
       route(req.method ?? "GET", path, body).then(
         (answer) => {
           res.writeHead(answer ? 200 : 404, { "Content-Type": "application/json" }).end(JSON.stringify(answer ?? {}));

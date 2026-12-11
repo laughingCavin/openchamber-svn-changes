@@ -1,22 +1,35 @@
 // service/main.ts
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 var token = process.env.OPENCHAMBER_SERVICE_TOKEN ?? "";
+if (!token) {
+  process.stderr.write("[svn-changes] OPENCHAMBER_SERVICE_TOKEN \u672A\u8BBE\u7F6E\uFF0C\u670D\u52A1\u62D2\u7EDD\u542F\u52A8\n");
+  process.exit(1);
+}
 var MAX_OUTPUT = 4e5;
 var TIMEOUT_MS = 12e4;
 var EDIT_STORE = join(homedir(), ".openchamber-svn-changes", "edits");
-function decodeBuf(b) {
+function decodeBuf(b, cut = false) {
+  const strictUtf8 = (x) => new TextDecoder("utf-8", { fatal: true }).decode(x);
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(b);
+    return strictUtf8(b);
   } catch {
-    try {
-      return new TextDecoder("gbk").decode(b);
-    } catch {
-      return b.toString("latin1");
+  }
+  if (cut) {
+    for (let back = 1; back <= 3 && back < b.length; back++) {
+      try {
+        return strictUtf8(b.subarray(0, b.length - back));
+      } catch {
+      }
     }
+  }
+  try {
+    return new TextDecoder("gbk").decode(b);
+  } catch {
+    return b.toString("latin1");
   }
 }
 function runProgram(program, args, cwd) {
@@ -24,6 +37,7 @@ function runProgram(program, args, cwd) {
     let out = Buffer.alloc(0);
     let err = Buffer.alloc(0);
     let truncated = false;
+    let errCut = false;
     let child;
     try {
       child = spawn(program, args, { cwd, windowsHide: true });
@@ -53,6 +67,7 @@ function runProgram(program, args, cwd) {
     });
     child.stderr.on("data", (d) => {
       if (err.length < 2e4) err = Buffer.concat([err, d]);
+      else errCut = true;
     });
     child.on("error", (e) => {
       clearTimeout(timer);
@@ -60,7 +75,7 @@ function runProgram(program, args, cwd) {
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ code: code ?? -1, out: decodeBuf(out), err: decodeBuf(err), truncated });
+      resolve({ code: code ?? -1, out: decodeBuf(out, truncated), err: decodeBuf(err, errCut), truncated });
     });
   });
 }
@@ -92,20 +107,66 @@ function parseStatusXml(xml) {
   }
   return { entries, truncated };
 }
+var journalFileCache = /* @__PURE__ */ new Map();
+function readJournalFile(f) {
+  const full = join(EDIT_STORE, f);
+  let st;
+  try {
+    st = statSync(full);
+  } catch {
+    journalFileCache.delete(f);
+    return null;
+  }
+  const cached = journalFileCache.get(f);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
+  let head = null;
+  const entries = [];
+  const seenPerFile = /* @__PURE__ */ new Set();
+  let readOk = false;
+  try {
+    for (const line of readFileSync(full, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const e = JSON.parse(line.replace(/^\uFEFF/, ""));
+        if (!head) {
+          const sid = typeof e.sessionId === "string" ? e.sessionId : "";
+          const parent = typeof e.parentId === "string" && e.parentId ? e.parentId : null;
+          head = sid ? { sid, parent } : null;
+        } else if (!head.parent) {
+          const parent = typeof e.parentId === "string" && e.parentId ? e.parentId : null;
+          if (parent) head = { sid: head.sid, parent };
+        }
+        const key = typeof e.callId === "string" && e.callId ? `c:${e.callId}` : `r:${entries.length}`;
+        if (seenPerFile.has(key)) continue;
+        seenPerFile.add(key);
+        entries.push(e);
+      } catch {
+      }
+    }
+    readOk = true;
+  } catch {
+  }
+  if (!readOk) {
+    journalFileCache.delete(f);
+    return null;
+  }
+  const v = { mtimeMs: st.mtimeMs, size: st.size, head, entries };
+  journalFileCache.set(f, v);
+  return v;
+}
 function readSessionEdits(sessionId) {
   const heads = /* @__PURE__ */ new Map();
   if (existsSync(EDIT_STORE)) {
-    for (const f of readdirSync(EDIT_STORE)) {
+    let names = [];
+    try {
+      names = readdirSync(EDIT_STORE);
+    } catch {
+      names = [];
+    }
+    for (const f of names) {
       if (!f.endsWith(".jsonl")) continue;
-      try {
-        const firstLine = readFileSync(join(EDIT_STORE, f), "utf8").split("\n").find((l) => l.trim());
-        if (!firstLine) continue;
-        const head = JSON.parse(firstLine.replace(/^\uFEFF/, ""));
-        const sid = typeof head.sessionId === "string" ? head.sessionId : "";
-        const parent = typeof head.parentId === "string" && head.parentId ? head.parentId : null;
-        if (sid) heads.set(f, { sid, parent });
-      } catch {
-      }
+      const parsed = readJournalFile(f);
+      if (parsed?.head) heads.set(f, parsed.head);
     }
   }
   const wanted = /* @__PURE__ */ new Set([String(sessionId)]);
@@ -119,29 +180,91 @@ function readSessionEdits(sessionId) {
       }
     }
   }
+  const selfFile = `${String(sessionId).replace(/[^A-Za-z0-9._-]/g, "_")}.jsonl`;
+  const statList = [];
+  for (const [f, info] of heads) {
+    if (!wanted.has(info.sid)) continue;
+    try {
+      const st = statSync(join(EDIT_STORE, f));
+      statList.push([f, st.mtimeMs, st.size]);
+    } catch {
+      continue;
+    }
+  }
+  if (!statList.some(([f]) => f === selfFile)) {
+    try {
+      const st = statSync(join(EDIT_STORE, selfFile));
+      statList.push([selfFile, st.mtimeMs, st.size]);
+    } catch {
+    }
+  }
+  statList.sort((a, b) => a[0] < b[0] ? -1 : 1);
+  const fingerprint = JSON.stringify(statList);
   const out = [];
   const seen = /* @__PURE__ */ new Set();
   const readOne = (f) => {
-    const full = join(EDIT_STORE, f);
-    if (!existsSync(full)) return;
-    for (const line of readFileSync(full, "utf8").split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        const e = JSON.parse(line.replace(/^\uFEFF/, ""));
-        const key = typeof e.callId === "string" && e.callId ? `c:${e.callId}` : `r:${f}:${out.length}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push(e);
-      } catch {
-      }
+    const parsed = readJournalFile(f);
+    if (!parsed) return;
+    for (const e of parsed.entries) {
+      const key = typeof e.callId === "string" && e.callId ? `c:${e.callId}` : `r:${f}:${out.length}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(e);
     }
   };
   for (const [f, info] of heads) {
     if (wanted.has(info.sid)) readOne(f);
   }
-  readOne(`${String(sessionId).replace(/[^A-Za-z0-9._-]/g, "_")}.jsonl`);
+  readOne(selfFile);
   out.sort((a, b) => Number(b.ts ?? 0) - Number(a.ts ?? 0));
-  return out.slice(0, 200);
+  return { edits: out.slice(0, 200), fingerprint };
+}
+var fontsCache = null;
+var cleanFontName = (name) => {
+  if (!name) return null;
+  let f = name.replace(/\s*\((TrueType|TrueTypeVision|OpenType|Type1|All|Catalog|VGA res)[^)]*\)\s*$/i, "").trim();
+  const parts = f.split(" & ").map((s) => s.trim()).filter((s) => s.length > 0);
+  const fams = [];
+  for (const base of parts) {
+    const g = base.replace(/\s+(Bold Italic|Light Italic|Bold|Italic|Regular|Light|SemiBold|Semilight|Black|Thin|Medium|ExtraBold|ExtraLight|Demibold|Condensed)\s*$/i, "").trim();
+    fams.push(g || base);
+  }
+  const out = fams.filter((s) => s.length > 0 && !/^HKEY_/i.test(s));
+  return out.length > 0 ? out.join(" & ") : null;
+};
+var queryFonts = (key) => new Promise((resolve) => {
+  const child = spawn("reg", ["query", key], { windowsHide: true });
+  const chunks = [];
+  child.stdout.on("data", (d) => {
+    chunks.push(d);
+  });
+  child.on("error", () => resolve([]));
+  child.on("close", (code) => {
+    let out;
+    try {
+      out = new TextDecoder("gbk").decode(Buffer.concat(chunks));
+    } catch {
+      out = Buffer.concat(chunks).toString("latin1");
+    }
+    resolve(code === 0 ? out.split(/\r?\n/).filter((l) => !/^HKEY_/i.test(l.trim())).map((l) => l.replace(/\s*REG_(EXPAND_)?SZ\s*.*$/, "").trim()).filter((l) => l.length > 0) : []);
+  });
+});
+async function installedFontFamilies() {
+  if (fontsCache) return fontsCache;
+  const raw = [];
+  if (process.platform === "win32") {
+    raw.push(...await queryFonts("HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"));
+    raw.push(...await queryFonts("HKCU\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"));
+  }
+  const fam = /* @__PURE__ */ new Set();
+  for (const name of raw) {
+    const f = cleanFontName(name);
+    if (f) {
+      for (const one of f.split(" & ")) fam.add(one);
+    }
+  }
+  fontsCache = Array.from(fam).sort((a, b) => a.localeCompare(b, "zh"));
+  return fontsCache;
 }
 var route = async (method, path, body) => {
   if (path === "/health") return { ok: true };
@@ -177,7 +300,7 @@ var route = async (method, path, body) => {
       let truncated = false;
       let firstErr = "";
       for (const batch of batches) {
-        const r2 = await runSvn(["status", "--xml", "--non-interactive", ...batch], directory);
+        const r2 = await runSvn(["status", "--xml", "--non-interactive", "--", ...batch], directory);
         if (r2.code !== 0 && r2.out.length === 0) {
           if (!firstErr) firstErr = r2.err || `svn exited with ${r2.code}`;
           continue;
@@ -205,7 +328,7 @@ var route = async (method, path, body) => {
         ...input.depth === "immediates" ? ["--depth", "immediates"] : []
       ];
     } else {
-      args = ["diff", "--internal-diff", "--non-interactive", ...file ? [file] : []];
+      args = ["diff", "--internal-diff", "--non-interactive", ...file ? ["--", file] : []];
     }
     const t0 = Date.now();
     const r = await runSvn(args, directory);
@@ -230,7 +353,11 @@ var route = async (method, path, body) => {
     }
     const sessionId = String(input.sessionId ?? "");
     if (!sessionId) return { error: "sessionId required" };
-    return { sessionId, edits: readSessionEdits(sessionId) };
+    const { edits, fingerprint } = readSessionEdits(sessionId);
+    if (typeof input.fingerprint === "string" && input.fingerprint === fingerprint) {
+      return { unchanged: true, fingerprint, edits: [] };
+    }
+    return { sessionId, edits, fingerprint };
   }
   if (method === "POST" && path === "/tags") {
     let input = {};
@@ -299,12 +426,29 @@ var route = async (method, path, body) => {
     }
     return { ok: true };
   }
+  if (method === "POST" && path === "/fonts") {
+    try {
+      return { fonts: await installedFontFamilies() };
+    } catch (e) {
+      return { fonts: [], error: String(e?.message ?? e) };
+    }
+  }
   if (method === "POST" && path === "/open") {
     try {
       const input = body ? JSON.parse(body) : {};
       const p = typeof input.path === "string" ? input.path.replace(/\//g, "\\") : "";
       if (!isAbsolutePath(p)) return { error: "\u4E0D\u662F\u7EDD\u5BF9\u8DEF\u5F84\uFF1A" + p };
-      if (!existsSync(p)) return { error: "\u6587\u4EF6\u4E0D\u5B58\u5728\uFF1A" + p };
+      if (p.startsWith("\\\\")) return { error: "\u4E0D\u652F\u6301 UNC/\u7F51\u7EDC\u8DEF\u5F84\uFF1A" + p };
+      let info;
+      try {
+        info = statSync(p);
+      } catch {
+        return { error: "\u6587\u4EF6\u4E0D\u5B58\u5728\uFF1A" + p };
+      }
+      if (!info.isFile()) return { error: "\u4E0D\u662F\u6587\u4EF6\uFF1A" + p };
+      if (/\.(exe|bat|cmd|com|msi|msp|mst|scr|pif|lnk|url|scf|hta|vbs|vbe|js|jse|wsf|wsh|ps1|psm1|psd1|cpl|reg|inf|gadget|jar|jnlp|application|diagcab)$/i.test(p)) {
+        return { error: "\u51FA\u4E8E\u5B89\u5168\u8003\u8651\u4E0D\u6253\u5F00\u53EF\u6267\u884C/\u811A\u672C\u7C7B\u6587\u4EF6\uFF1A" + p };
+      }
       let child;
       if (process.platform === "darwin") {
         child = spawn("open", [p], { windowsHide: true, detached: true, stdio: "ignore" });
@@ -347,13 +491,14 @@ var route = async (method, path, body) => {
         process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "Everything", "es.exe") : "",
         "C:\\Tools\\everything\\es.exe"
       ].filter((p) => p.length > 0);
-      const exportFile = join(tmpdir(), `svn-changes-find-${Date.now()}.txt`);
-      const esArgs = ["-n", String(limit), "-export-txt", exportFile, ...query.split(/\s+/)];
+      const exportFile = join(tmpdir(), `svn-changes-find-${Date.now()}-${process.pid}.txt`);
+      const tokens = query.split(/\s+/).filter(Boolean);
+      if (tokens.some((t) => t.startsWith("-"))) return { ok: false, error: "\u68C0\u7D22\u8BCD\u4E0D\u80FD\u5305\u542B\u4EE5 - \u5F00\u5934\u7684\u7247\u6BB5\uFF08\u4F1A\u88AB es.exe \u5F53\u4F5C\u9009\u9879\uFF09" };
+      const esArgs = ["-n", String(limit), "-export-txt", exportFile, ...tokens];
       let r = null;
-      let esMissing = false;
       for (const candidate of esCandidates) {
         const one = await runProgram(candidate, esArgs, homedir());
-        if (one.code === -1 && /enoent/i.test(one.err)) continue;
+        if (one.code === -1) continue;
         r = one;
         break;
       }
@@ -401,14 +546,22 @@ var route = async (method, path, body) => {
       const info = statSync(p);
       if (!info.isFile()) return { error: "\u4E0D\u662F\u6587\u4EF6\uFF1A" + p };
       const MAX_READ = 4e5;
-      const buf = readFileSync(p);
-      const truncated = buf.length > MAX_READ;
-      const data = truncated ? buf.subarray(0, MAX_READ) : buf;
+      const truncated = info.size > MAX_READ;
+      const buf = Buffer.alloc(truncated ? MAX_READ + 3 : info.size);
+      const fd = openSync(p, "r");
+      let data;
+      try {
+        data = buf.subarray(0, readSync(fd, buf, 0, buf.length, 0));
+      } finally {
+        closeSync(fd);
+      }
       const binary = data.includes(0);
-      const text = binary ? "" : decodeBuf(data);
+      const text = binary ? "" : decodeBuf(data, truncated);
       return { path: p, text, binary, truncated, size: info.size };
     } catch (e) {
-      return { error: String(e?.message ?? e) };
+      const msg = String(e?.message ?? e);
+      if (/ENOENT|no such file/i.test(msg)) return { error: "\u6587\u4EF6\u4E0D\u5B58\u5728\uFF08\u53EF\u80FD\u5DF2\u88AB\u5220\u9664\u6216\u6E05\u7406\uFF09", notFound: true };
+      return { error: msg.slice(0, 300) };
     }
   }
   return null;
@@ -418,16 +571,29 @@ http.createServer((req, res) => {
     res.writeHead(401).end();
     return;
   }
-  const path = new URL(req.url ?? "/", "http://x").pathname;
+  let path;
+  try {
+    path = new URL(req.url ?? "/", "http://x").pathname;
+  } catch {
+    res.writeHead(400).end();
+    return;
+  }
   if (path === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" }).end('{"ok":true}');
     return;
   }
   let body = "";
+  let tooBig = false;
+  req.setEncoding("utf8");
   req.on("data", (chunk) => {
     body += chunk;
+    if (body.length > 2e6) tooBig = true;
   });
   req.on("end", () => {
+    if (tooBig) {
+      res.writeHead(413, { "Content-Type": "application/json" }).end('{"error":"\u8BF7\u6C42\u4F53\u8FC7\u5927"}');
+      return;
+    }
     route(req.method ?? "GET", path, body).then(
       (answer) => {
         res.writeHead(answer ? 200 : 404, { "Content-Type": "application/json" }).end(JSON.stringify(answer ?? {}));

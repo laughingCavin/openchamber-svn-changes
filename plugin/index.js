@@ -66,6 +66,32 @@ function inputPaths(input) {
   return out.slice(0, 12);
 }
 
+// 删除捕获：opencode 无独立删除工具，AI 删文件走 bash rm/del 系命令——
+// 从命令行启发式抽取路径参数（覆盖常规形态：多路径、引号、旗标跳过），记录为删除条目
+function extractDeletedPaths(command) {
+  const out = [];
+  // 多行命令（node a.js\nrm b.txt）按行拆开参与分段
+  for (const seg of command.split(/&&|\|\||;|\||\n/)) {
+    const m = seg.match(/^\s*(?:sudo\s+)?(rm|rmdir|del|erase|Remove-Item|ri|unlink)\s/i);
+    if (!m) continue;
+    const rest = seg.slice(m.index + m[0].length);
+    const tokenRe = /"([^"]*)"|'([^']*)'|(\S+)/g;
+    let t;
+    while ((t = tokenRe.exec(rest)) !== null) {
+      const tok = t[1] ?? t[2] ?? t[3];
+      if (!tok) continue;
+      if (tok.startsWith("-")) continue; // unix 旗标（-f -rf）
+      if (/^\/\w{1,2}$/i.test(tok)) continue; // windows 式旗标（/f /q）
+      // 重定向起（2>/dev/null、>log、&>x），其后不再是路径——本机 shell 纪律强制 2>/dev/null，不拦几乎每条带重定向的 rm 都会出假路径
+      if (/^\d*[<>]/.test(tok) || tok.startsWith("&>")) break;
+      if (/^(\/dev\/null|nul)$/i.test(tok)) continue;
+      out.push(tok);
+      if (out.length >= 12) return out;
+    }
+  }
+  return out;
+}
+
 function record(entry) {
   try {
     mkdirSync(STORE, { recursive: true });
@@ -84,7 +110,38 @@ export default {
     await ctx.tool.hook("execute.after", async (event) => {
       try {
         if (!event || event.status !== "completed") return;
-        if (!EDIT_TOOLS.has(event.tool) || !event.sessionID) return;
+        if (!event.sessionID) return;
+        // 删除捕获：bash 删除命令 → 记删除条目（无 diff，deleted 标记）。
+        // 工具名双认：本机 opencode 环境的 shell 工具叫 "shell"（radar payload 实证），
+        // opencode 原生 CLI 叫 "bash"——只认一个就漏（2026-12-11 rm 实测漏记的根因）
+        const toolName = String(event.tool ?? "").toLowerCase();
+        if ((toolName === "bash" || toolName === "shell") && typeof event.input?.command === "string") {
+          const delPaths = extractDeletedPaths(event.input.command);
+          if (delPaths.length === 0) return;
+          let pid = null, st = null, ag = null;
+          try {
+            const s = await ctx.session.get({ sessionID: event.sessionID });
+            pid = s?.parentID ?? s?.parentId ?? null;
+            if (typeof s?.title === "string" && s.title) st = s.title;
+            if (typeof s?.agent === "string" && s.agent) ag = s.agent;
+          } catch {}
+          record({
+            ts: Date.now(),
+            sessionId: event.sessionID,
+            parentId: pid,
+            sessionTitle: st,
+            agent: ag,
+            turnId: typeof event.messageID === "string" && event.messageID ? event.messageID : null,
+            callId: event.id ?? event.toolUseID ?? null,
+            tool: toolName,
+            deleted: true,
+            files: delPaths,
+            diff: null,
+            content: null,
+          });
+          return;
+        }
+        if (!EDIT_TOOLS.has(event.tool)) return;
         const { files, diff } = extractFromEvent(event);
         if (files.length === 0) files.push(...inputPaths(event.input));
         // `write` carries no patch (new file has no old side): keep the written
@@ -113,6 +170,7 @@ export default {
           parentId,
           sessionTitle,
           agent,
+          turnId: typeof event.messageID === "string" && event.messageID ? event.messageID : null,
           callId: event.id ?? null,
           tool: event.tool,
           version: "final-2",

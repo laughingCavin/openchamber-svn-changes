@@ -16697,7 +16697,17 @@ ${GUEST_UI_LOOK_CSS}`;
     head.appendChild(line1);
     head.appendChild(line2);
     if (model.files.length === 0) {
-      body.appendChild(h("div", { class: "svc-empty" }, h("div", null, h("div", { style: "font-weight:600;margin-bottom:6px" }, model.title), model.note ?? "\u6CA1\u6709\u53EF\u663E\u793A\u7684\u5DEE\u5F02\u3002")));
+      body.appendChild(h(
+        "div",
+        { class: "svc-empty" },
+        h(
+          "div",
+          { class: "svc-empty-box" },
+          emptyIcon(),
+          h("div", { class: "svc-empty-title" }, model.title),
+          h("div", { class: "svc-empty-note" }, model.note ?? "\u6CA1\u6709\u53EF\u663E\u793A\u7684\u5DEE\u5F02\u3002")
+        )
+      ));
       return;
     }
     const stats = statsOf(model.files);
@@ -16709,8 +16719,10 @@ ${GUEST_UI_LOOK_CSS}`;
       line1.appendChild(h("button", { class: "svc-btn svc-navbtn", type: "button", title: "\u4E0B\u4E00\u4E2A\u6587\u4EF6 (\u2193)", disabled: idx >= total - 1, onClick: () => onNav?.(idx + 1) }, "\u2193"));
       line1.appendChild(h("span", { class: "svc-pos" }, `${idx + 1} / ${total}`));
     }
-    line1.appendChild(h("span", { class: "svc-head-path", title: model.title }, multi && total <= FILE_LIST_MIN ? `${model.title}  \xB7  ${total} \u4E2A\u6587\u4EF6` : model.title));
-    if (stats.added || stats.deleted) line1.appendChild(h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + stats.added), h("span", { class: "svc-stat-del" }, "\u2212" + stats.deleted)));
+    if (total > 1) {
+      line1.appendChild(h("span", { class: "svc-head-path", title: model.title }, multi && total <= FILE_LIST_MIN ? `${model.title}  \xB7  ${total} \u4E2A\u6587\u4EF6` : model.title));
+      if (stats.added || stats.deleted) line1.appendChild(h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + stats.added), h("span", { class: "svc-stat-del" }, "\u2212" + stats.deleted)));
+    }
     seg(line1, [
       { label: "\u5E76\u6392", on: model.split && !prefs.full, onClick: () => {
         prefs.split = true;
@@ -16865,6 +16877,16 @@ ${GUEST_UI_LOOK_CSS}`;
     if (a) label += `\uFF08${a}\uFF09`;
     return label;
   }
+  function childTagEl(e) {
+    const full = childSuffix(e);
+    if (!full) return null;
+    const name = typeof e.agent === "string" && e.agent ? e.agent : "\u5B50\u4EE3\u7406";
+    return h("span", { class: "svc-childtag", title: full.replace(/^ · /, "") }, name);
+  }
+  function childAgentName(e) {
+    if (!(e.sessionId && sessionId && String(e.sessionId) !== sessionId)) return null;
+    return typeof e.agent === "string" && e.agent ? e.agent : "\u5B50\u4EE3\u7406";
+  }
   var editsSeq = 0;
   var editsSelected = null;
   var editsFilter = "";
@@ -16918,6 +16940,22 @@ ${GUEST_UI_LOOK_CSS}`;
       default:
         return { letter: "?", cls: "Q" };
     }
+  }
+  function emptyIcon() {
+    const ns = "http://www.w3.org/2000/svg";
+    const el2 = document.createElementNS(ns, "svg");
+    el2.setAttribute("viewBox", "0 0 24 24");
+    el2.setAttribute("width", "26");
+    el2.setAttribute("height", "26");
+    el2.setAttribute("fill", "none");
+    el2.setAttribute("stroke", "currentColor");
+    el2.setAttribute("stroke-width", "1.5");
+    el2.setAttribute("stroke-linecap", "round");
+    el2.setAttribute("stroke-linejoin", "round");
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z M14 3v5h5 M9.5 15h5 M12 12.5v5");
+    el2.appendChild(p);
+    return el2;
   }
   function searchIcon() {
     const ns = "http://www.w3.org/2000/svg";
@@ -17086,11 +17124,26 @@ ${GUEST_UI_LOOK_CSS}`;
     right.appendChild(body);
     return { head, body };
   }
-  function groupedCards(container, groups) {
+  var groupCollapsedState = /* @__PURE__ */ new Map();
+  function groupedCards(container, scope, groups, onToggle, expandAll = false) {
+    let first = true;
     for (const g of groups) {
       if (g.cards.length === 0) continue;
-      container.appendChild(h("div", { class: "svc-dayhead" }, g.title));
-      for (const c2 of g.cards) container.appendChild(c2);
+      const k = scope + ":" + g.key;
+      const collapsed = expandAll ? false : groupCollapsedState.get(k) ?? !first;
+      container.appendChild(h(
+        "div",
+        { class: "svc-dayhead svc-dayhead-tgl", role: "button", title: collapsed ? "\u5C55\u5F00\u8FD9\u4E00\u7EC4" : "\u6536\u8D77\u8FD9\u4E00\u7EC4", onClick: () => {
+          groupCollapsedState.set(k, !collapsed);
+          onToggle();
+        } },
+        h("span", { class: "svc-chev" + (collapsed ? " svc-chev-off" : "") }, "\u25BE"),
+        h("span", { class: "svc-dayhead-title" }, g.title),
+        g.badge ?? null,
+        h("span", { class: "svc-dayhead-cnt" }, String(g.cards.length))
+      ));
+      if (!collapsed) for (const c2 of g.cards) container.appendChild(c2);
+      first = false;
     }
   }
   function takeBodyKeep(body) {
@@ -17371,7 +17424,7 @@ ${GUEST_UI_LOOK_CSS}`;
       else if (editsGroupBy === "turn") paintEditsTurnRight();
     }));
     head.appendChild(h("span", { class: "svc-pos", title: "\u8BB0\u5F55\u6570", "data-edits-count": "1" }, String((editsEntries ?? []).length)));
-    const bar = h("div", { style: "flex:1 1 100%;display:flex;gap:6px;flex-wrap:wrap;align-items:center;min-width:0" });
+    const bar = h("div", { style: "flex:1 1 100%;display:flex;gap:4px;flex-wrap:wrap;align-items:center;min-width:0" });
     const refilter = (apply) => {
       apply();
       paintEditsLeft();
@@ -17478,12 +17531,18 @@ ${GUEST_UI_LOOK_CSS}`;
       const badge = e.deleted ? { letter: "D", cls: "D" } : e.tool === "write" ? { letter: "A", cls: "A" } : e.tool === "edit" ? { letter: "M", cls: "M" } : { letter: "R", cls: "R" };
       const parsed = filesOfEdit(i);
       const st = parsed.length ? statsOf(parsed) : { added: 0, deleted: 0 };
-      const child = childSuffix(e);
       return h(
         "button",
-        { class: "svc-card" + (editsSelected === i ? " svc-on" : ""), type: "button", "data-i": String(i), onClick: () => selectEdit(i) },
-        h("div", { class: "svc-card-meta" }, h("span", { class: "svc-act svc-act-" + badge.cls }, badge.letter), h("span", { class: "svc-card-path", title: files[0] ?? "" }, nameText), h("span", { class: "svc-when", title: fullTime(Number(e.ts)) }, smartWhen(Number(e.ts)))),
-        h("div", { class: "svc-card-meta" }, h("span", null, `${e.tool}${child}`), parsed.length ? statSpan(st.added, st.deleted) : h("span", null, e.deleted ? "\u5DF2\u5220\u9664" : "\u65E0 diff"), h("span", { class: "svc-dir", title: sp.parent }, sp.parent))
+        { class: "svc-card" + (editsSelected === i ? " svc-on" : ""), type: "button", "data-i": String(i), title: `${e.tool} \xB7 ${fullTime(Number(e.ts))}${files.length > 1 ? ` \xB7 \u5171 ${files.length} \u4E2A\u6587\u4EF6` : ""}${sp.parent ? ` \xB7 ${sp.parent}` : ""}`, onClick: () => selectEdit(i) },
+        h(
+          "div",
+          { class: "svc-card-meta" },
+          h("span", { class: "svc-act svc-act-" + badge.cls }, badge.letter),
+          h("span", { class: "svc-card-path", title: files[0] ?? "" }, nameText),
+          childTagEl(e),
+          parsed.length ? statSpan(st.added, st.deleted) : e.deleted ? h("span", { class: "svc-note", style: "padding:0" }, "\u5DF2\u5220\u9664") : null,
+          h("span", { class: "svc-when", title: fullTime(Number(e.ts)) }, smartWhen(Number(e.ts)))
+        )
       );
     };
     if (editsGroupBy === "file") {
@@ -17514,16 +17573,25 @@ ${GUEST_UI_LOOK_CSS}`;
         const first = edits[idxs[0]];
         const kind0 = editKind(first);
         const act = kind0 === "add" ? { cls: "A", letter: "A" } : kind0 === "del" ? { cls: "D", letter: "D" } : { cls: "M", letter: "M" };
+        const agents = Array.from(new Set(idxs.map((i) => childAgentName(edits[i])).filter((x) => !!x)));
         body.appendChild(h(
           "button",
-          { class: "svc-card" + (fileSelKey === key ? " svc-on" : ""), type: "button", "data-f": key, onClick: () => {
+          { class: "svc-card" + (fileSelKey === key ? " svc-on" : ""), type: "button", "data-f": key, title: `${fullTime(Number(first.ts))} \u8D77 \xB7 \u5171 ${idxs.length} \u8F6E\u4FEE\u6539${sp.parent ? ` \xB7 ${sp.parent}` : ""}`, onClick: () => {
             fileSelKey = key;
             editsSelected = null;
             paintEditsBody();
             paintEditsFileRight();
           } },
-          h("div", { class: "svc-card-meta" }, h("span", { class: "svc-act svc-act-" + act.cls }, act.letter), h("span", { class: "svc-card-path", title: key }, sp.name), h("span", { class: "svc-when", title: fullTime(Number(first.ts)) }, idxs.length + " \u8F6E")),
-          h("div", { class: "svc-card-meta" }, added || deleted ? statSpan(added, deleted) : h("span", null, "\u65E0 diff"), h("span", { class: "svc-dir", title: sp.parent }, sp.parent))
+          h(
+            "div",
+            { class: "svc-card-meta" },
+            h("span", { class: "svc-act svc-act-" + act.cls }, act.letter),
+            h("span", { class: "svc-card-path", title: key }, sp.name),
+            agents.length ? h("span", { class: "svc-childtag", title: "\u5B50\u4F1A\u8BDD\u53C2\u4E0E\uFF1A" + agents.join("\u3001") }, agents.join("\u3001")) : null,
+            h("span", { class: "svc-pos" }, idxs.length + " \u8F6E"),
+            added || deleted ? statSpan(added, deleted) : null,
+            h("span", { class: "svc-dir", title: sp.parent }, sp.parent)
+          )
         ));
       }
     } else if (editsGroupBy === "type") {
@@ -17532,12 +17600,15 @@ ${GUEST_UI_LOOK_CSS}`;
       for (const k of ["edit", "add", "del", "other"]) {
         const idx = shown.filter((i) => editKind(edits[i]) === k);
         if (idx.length === 0) continue;
-        groups.push({ title: `${kindLabel[k]}\uFF08${idx.length}\uFF09`, cards: idx.map(makeCard) });
+        groups.push({ key: k, title: kindLabel[k], cards: idx.map(makeCard) });
       }
-      groupedCards(body, groups);
+      groupedCards(body, "type", groups, paintEditsBody, !!editsFilter.trim());
     } else if (editsGroupBy === "turn") {
       const turns = buildEditsTurns(edits, shown);
       const nums = buildTurnNumbers(edits);
+      const dayGroups = [];
+      const dayIndex = /* @__PURE__ */ new Map();
+      const dayAgentSets = /* @__PURE__ */ new Map();
       for (const t of turns) {
         const idxs = t.idxs;
         const first = edits[idxs[0]], last = edits[idxs[idxs.length - 1]];
@@ -17555,31 +17626,64 @@ ${GUEST_UI_LOOK_CSS}`;
         }
         const timeRange = fullTime(Number(last.ts)).slice(11, 16) !== fullTime(Number(first.ts)).slice(11, 16) ? `${smartWhen(Number(last.ts))} \u2013 ${fullTime(Number(first.ts)).slice(11, 16)}` : smartWhen(Number(first.ts));
         const child = childSuffix(first);
-        body.appendChild(h(
+        const card = h(
           "button",
-          { class: "svc-card" + (turnSelKey === t.key ? " svc-on" : ""), type: "button", "data-t": t.key, title: `\u7B2C ${num} \u8F6E \xB7 ${fullTime(Number(last.ts))} \u2013 ${fullTime(Number(first.ts))}`, onClick: () => {
+          { class: "svc-card" + (turnSelKey === t.key ? " svc-on" : ""), type: "button", "data-t": t.key, title: `\u7B2C ${num} \u8F6E \xB7 ${fullTime(Number(last.ts))} \u2013 ${fullTime(Number(first.ts))}${kindText ? ` \xB7 ${kindText}` : ""}${child}`, onClick: () => {
             turnSelKey = t.key;
             editsSelected = null;
             editsActiveFile = 0;
             paintEditsBody();
             paintEditsTurnRight();
           } },
-          h("div", { class: "svc-card-meta" }, h("span", { class: "svc-card-path", title: kindText }, `\u7B2C ${num} \u8F6E \xB7 ${idxs.length} \u6761\u6539\u52A8 \xB7 ${fileCount} \u6587\u4EF6`), h("span", { class: "svc-when", title: timeRange }, smartWhenSec(Number(first.ts)))),
-          h("div", { class: "svc-card-meta" }, h("span", null, kindText + child), added || deleted ? statSpan(added, deleted) : null)
-        ));
+          h(
+            "div",
+            { class: "svc-card-meta" },
+            h("span", { class: "svc-card-path", title: kindText }, `\u7B2C ${num} \u8F6E \xB7 ${idxs.length} \u6761 \xB7 ${fileCount} \u6587\u4EF6`),
+            childTagEl(first),
+            added || deleted ? statSpan(added, deleted) : null,
+            h("span", { class: "svc-when", title: timeRange }, smartWhenSec(Number(first.ts)))
+          )
+        );
+        const d = new Date(Number(first.ts));
+        const dk = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+        let g = dayIndex.get(dk);
+        if (!g) {
+          g = { key: dk, title: dayKey(Number(first.ts)), cards: [], badge: null };
+          dayIndex.set(dk, g);
+          dayGroups.push(g);
+        }
+        g.cards.push(card);
+        const ag = childAgentName(first);
+        if (ag) {
+          let set = dayAgentSets.get(dk);
+          if (!set) {
+            set = /* @__PURE__ */ new Set();
+            dayAgentSets.set(dk, set);
+          }
+          set.add(ag);
+        }
       }
+      for (const g of dayGroups) {
+        const set = dayAgentSets.get(g.key);
+        if (set && set.size > 0) {
+          const list2 = Array.from(set);
+          g.badge = h("span", { class: "svc-childtag", title: "\u542B\u5B50\u4F1A\u8BDD\u56DE\u5408\uFF1A" + list2.join("\u3001") }, list2.join("\u3001"));
+        }
+      }
+      groupedCards(body, "turn", dayGroups, paintEditsBody, !!editsFilter.trim());
     } else {
       const groups = [];
       for (const i of shown) {
-        const day = dayKey(Number(edits[i].ts));
-        let g = groups.find((x) => x.title === day);
+        const d = new Date(Number(edits[i].ts));
+        const dk = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+        let g = groups.find((x) => x.key === dk);
         if (!g) {
-          g = { title: day, cards: [] };
+          g = { key: dk, title: dayKey(Number(edits[i].ts)), cards: [] };
           groups.push(g);
         }
         g.cards.push(makeCard(i));
       }
-      groupedCards(body, groups);
+      groupedCards(body, "time", groups, paintEditsBody, !!editsFilter.trim());
     }
     if (pendingLeftScroll != null) {
       const t = pendingLeftScroll;
@@ -17703,7 +17807,7 @@ ${GUEST_UI_LOOK_CSS}`;
     if (editsSelected == null || !editsEntries || !editsEntries[editsSelected]) {
       detailNav = null;
       const { body } = rightPanel(editsRight);
-      body.appendChild(h("div", { class: "svc-empty" }, (editsLayout === "bottom" ? "\u5728\u4E0A\u65B9" : "\u5728\u5DE6\u4FA7") + "\u9009\u62E9\u4E00\u6761\u6539\u52A8\u8BB0\u5F55\uFF0C\u8FD9\u91CC\u663E\u793A\u5B83\u7684 diff"));
+      body.appendChild(h("div", { class: "svc-empty" }, (editsLayout === "bottom" || document.body.classList.contains("svc-narrow") ? "\u5728\u4E0A\u65B9" : "\u5728\u5DE6\u4FA7") + "\u9009\u62E9\u4E00\u6761\u6539\u52A8\u8BB0\u5F55\uFF0C\u8FD9\u91CC\u663E\u793A\u5B83\u7684 diff"));
       return;
     }
     const i = editsSelected;
@@ -17730,7 +17834,7 @@ ${GUEST_UI_LOOK_CSS}`;
     detailNav = null;
     const { head, body } = rightPanel(editsRight);
     if (!fileSelKey) {
-      body.appendChild(h("div", { class: "svc-empty" }, (editsLayout === "bottom" ? "\u5728\u4E0A\u65B9" : "\u5728\u5DE6\u4FA7") + "\u9009\u62E9\u4E00\u4E2A\u6587\u4EF6\uFF0C\u8FD9\u91CC\u6309\u4FEE\u6539\u8F6E\u6B21\u56DE\u653E\u5B83\u7684\u6BCF\u6B21\u53D8\u66F4"));
+      body.appendChild(h("div", { class: "svc-empty" }, (editsLayout === "bottom" || document.body.classList.contains("svc-narrow") ? "\u5728\u4E0A\u65B9" : "\u5728\u5DE6\u4FA7") + "\u9009\u62E9\u4E00\u4E2A\u6587\u4EF6\uFF0C\u8FD9\u91CC\u6309\u4FEE\u6539\u8F6E\u6B21\u56DE\u653E\u5B83\u7684\u6BCF\u6B21\u53D8\u66F4"));
       return;
     }
     const edits = editsEntries ?? [];
@@ -17928,13 +18032,13 @@ ${GUEST_UI_LOOK_CSS}`;
         const k = wcEntries.indexOf(en);
         cards.push(h(
           "button",
-          { class: "svc-card" + (wcSelected === en.path ? " svc-on" : ""), type: "button", "data-k": String(k), title: en.path, onClick: () => openWcFileDiff(en.path) },
+          { class: "svc-card" + (wcSelected === en.path ? " svc-on" : ""), type: "button", "data-k": String(k), title: `${en.path} \xB7 ${labelOf[item] ?? kind}`, onClick: () => openWcFileDiff(en.path) },
           h("div", { class: "svc-card-meta" }, h("span", { class: "svc-act svc-act-" + b.cls }, b.letter), h("span", { class: "svc-card-path" }, sp.name), h("span", { class: "svc-dir", title: sp.parent }, sp.parent))
         ));
       }
-      if (cards.length) groups.push({ title: `${labelOf[item]}\uFF08${cards.length}\uFF09`, cards });
+      if (cards.length) groups.push({ key: item, title: labelOf[item], cards });
     }
-    groupedCards(body, groups);
+    groupedCards(body, "wc", groups, paintWcBody, !!wcFilter.trim());
     if (pendingWcLeftScroll != null) {
       const t = pendingWcLeftScroll;
       pendingWcLeftScroll = null;
@@ -18080,29 +18184,15 @@ ${GUEST_UI_LOOK_CSS}`;
       return row;
     };
     const rebuild = () => buildSettingsInto(host2);
-    let installedFontsPromise = null;
-    const ensureInstalledFonts = () => {
-      if (!installedFontsPromise) installedFontsPromise = svc("/fonts", {}).then((r) => Array.isArray(r.fonts) ? r.fonts : []).catch(() => []);
-      return installedFontsPromise;
-    };
-    const fontPicker = (input, hintEl, apply) => {
-      const sel = h("select", {
-        style: "flex:none;width:auto;box-sizing:border-box;border:1px solid var(--svc-line);background:transparent;color:inherit;border-radius:7px;padding:5px 8px;font:inherit;font-size:12px;max-width:45%",
-        title: "\u4ECE\u672C\u673A\u5DF2\u5B89\u88C5\u5B57\u4F53\u4E2D\u9009\u62E9\uFF08\u9009\u4E2D\u5373\u66FF\u6362\u8F93\u5165\u6846\uFF09",
-        onChange: (e) => {
-          const v2 = e.target.value;
-          e.target.selectedIndex = 0;
-          if (!v2) return;
-          input.value = v2;
-          apply(v2);
-          hintEl.textContent = fontInstallHint(v2);
-        }
-      }, h("option", { value: "" }, "\u9009\u62E9\u5DF2\u5B89\u88C5\u5B57\u4F53\u586B\u5165\u2026"));
-      void ensureInstalledFonts().then((fonts) => {
-        for (const f of fonts) sel.appendChild(h("option", { value: f }, f));
-        sel.firstChild.textContent = fonts.length > 0 ? "\u9009\u62E9\u5DF2\u5B89\u88C5\u5B57\u4F53\u586B\u5165\u2026\uFF08" + fonts.length + "\uFF09" : "\u672A\u83B7\u53D6\u5230\u5DF2\u5B89\u88C5\u5B57\u4F53";
+    const syncFontSeg = (row, isCustom) => {
+      const segEl = row.querySelector(".svc-seg");
+      if (!segEl) return;
+      const btns = Array.from(segEl.children);
+      btns.forEach((b, i) => {
+        const on = i === 1 === isCustom;
+        b.classList.toggle("svc-on", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
       });
-      return sel;
     };
     const uiBlock = block2("\u754C\u9762\u5B57\u4F53");
     segRow(uiBlock, [
@@ -18119,25 +18209,20 @@ ${GUEST_UI_LOOK_CSS}`;
         rebuild();
       } }
     ]);
-    const uiInput = h("input", { style: inputStyle, maxlength: 100, placeholder: "\u5B57\u4F53\u6808\uFF0C\u9017\u53F7\u5206\u9694\uFF0C\u5982\uFF1ANoto Sans SC, Segoe UI", value: uiFontOverride, onInput: (e) => {
+    const uiRow = h("div", { class: "svc-set-row" });
+    const uiInput = h("input", { style: inputStyle, maxLength: 100, placeholder: "\u8F93\u5165\u5B57\u4F53\u540D\u53EF\u641C\u7D22\u672C\u673A\u5B57\u4F53\uFF08\u5982\uFF1AYaHei\uFF09\uFF0C\u6216\u76F4\u63A5\u8F93\u5165\u5B57\u4F53\u6808", value: uiFontOverride, onInput: (e) => {
       uiFontOverride = e.target.value;
       saveSettingsPref("uiFontOverride", uiFontOverride);
       applyFonts();
       uiHintEl.textContent = fontInstallHint(uiFontOverride);
+      syncFontSeg(uiRow, uiFontOverride !== "");
     } });
+    attachFontDatalist(uiInput, "svc-fonts-ui");
     const uiHintEl = h("div", { class: "svc-set-hint" }, fontInstallHint(uiFontOverride));
-    const uiApply = (v2) => {
-      uiFontOverride = v2;
-      saveSettingsPref("uiFontOverride", v2);
-      applyFonts();
-      uiHintEl.textContent = fontInstallHint(v2);
-    };
-    const uiRow = h("div", { class: "svc-set-row" });
-    uiRow.appendChild(fontPicker(uiInput, uiHintEl, uiApply));
     uiRow.appendChild(uiInput);
     uiBlock.appendChild(uiRow);
     uiBlock.appendChild(uiHintEl);
-    uiBlock.appendChild(h("div", { class: "svc-set-hint" }, "\u7528\u9017\u53F7\u5206\u9694\u5907\u7528\u5B57\u4F53\uFF08\u6574\u4F53\u6700\u591A 100 \u5B57\u7B26\uFF09\u3002\u4E2D\u6587\u5B57\u4F53\u4F1A\u5728\u4FDD\u5B58\u65F6\u81EA\u52A8\u8865\u5165\u56DE\u9000\u94FE\uFF0C\u65E0\u9700\u624B\u5199\u3002"));
+    uiBlock.appendChild(h("div", { class: "svc-set-hint" }, "\u8F93\u5165\u5373\u8FC7\u6EE4\u672C\u673A\u5DF2\u5B89\u88C5\u5B57\u4F53\uFF08\u70B9\u9009\u586B\u5165\uFF09\uFF1B\u4E5F\u53EF\u624B\u8F93\u9017\u53F7\u5206\u9694\u7684\u5907\u7528\u5B57\u4F53\u6808\uFF08\u6574\u4F53\u6700\u591A 100 \u5B57\u7B26\uFF09\u3002\u4E2D\u6587\u5B57\u4F53\u4F1A\u81EA\u52A8\u8865\u5165\u56DE\u9000\u94FE\uFF0C\u65E0\u9700\u624B\u5199\u3002"));
     const codeBlock = block2("\u4EE3\u7801\u5B57\u4F53");
     segRow(codeBlock, [
       { label: "\u8DDF\u968F Chamber", on: codeFontOverride === "", onClick: () => {
@@ -18153,21 +18238,16 @@ ${GUEST_UI_LOOK_CSS}`;
         rebuild();
       } }
     ]);
-    const codeInput = h("input", { style: inputStyle, maxlength: 100, placeholder: "\u5B57\u4F53\u6808\uFF0C\u9017\u53F7\u5206\u9694\uFF0C\u5982\uFF1AMaple Mono NF CN, Consolas", value: codeFontOverride, onInput: (e) => {
+    const codeRow = h("div", { class: "svc-set-row" });
+    const codeInput = h("input", { style: inputStyle, maxLength: 100, placeholder: "\u8F93\u5165\u5B57\u4F53\u540D\u53EF\u641C\u7D22\u672C\u673A\u5B57\u4F53\uFF08\u5982\uFF1AMaple\uFF09\uFF0C\u6216\u76F4\u63A5\u8F93\u5165\u5B57\u4F53\u6808", value: codeFontOverride, onInput: (e) => {
       codeFontOverride = e.target.value;
       saveSettingsPref("codeFontOverride", codeFontOverride);
       applyFonts();
       codeHintEl.textContent = fontInstallHint(codeFontOverride);
+      syncFontSeg(codeRow, codeFontOverride !== "");
     } });
+    attachFontDatalist(codeInput, "svc-fonts-code");
     const codeHintEl = h("div", { class: "svc-set-hint" }, fontInstallHint(codeFontOverride));
-    const codeApply = (v2) => {
-      codeFontOverride = v2;
-      saveSettingsPref("codeFontOverride", v2);
-      applyFonts();
-      codeHintEl.textContent = fontInstallHint(v2);
-    };
-    const codeRow = h("div", { class: "svc-set-row" });
-    codeRow.appendChild(fontPicker(codeInput, codeHintEl, codeApply));
     codeRow.appendChild(codeInput);
     codeBlock.appendChild(codeRow);
     codeBlock.appendChild(codeHintEl);
@@ -18709,9 +18789,15 @@ ${GUEST_UI_LOOK_CSS}`;
     const sp = splitPath(path);
     return h(
       "button",
-      { class: "svc-card" + (fileSelPath === path ? " svc-on" : ""), type: "button", title: path, onClick: () => selectFileView(path) },
-      h("div", { class: "svc-card-meta" }, h("span", { class: "svc-card-path", title: path }, sp.name), h("span", { class: "svc-when" }, fmtSize(size))),
-      h("div", { class: "svc-card-meta" }, h("span", { class: "svc-when", title: fullTime(mtime) }, smartWhen(mtime)), h("span", { class: "svc-dir", title: sp.parent }, sp.parent))
+      { class: "svc-card" + (fileSelPath === path ? " svc-on" : ""), type: "button", title: `${path} \xB7 ${fullTime(mtime)}`, onClick: () => selectFileView(path) },
+      h(
+        "div",
+        { class: "svc-card-meta" },
+        h("span", { class: "svc-card-path", title: path }, sp.name),
+        h("span", { class: "svc-pos" }, fmtSize(size)),
+        h("span", { class: "svc-when", title: fullTime(mtime) }, smartWhen(mtime)),
+        h("span", { class: "svc-dir", title: sp.parent }, sp.parent)
+      )
     );
   }
   function paintRecentsInto(body, recents, q) {
@@ -18729,9 +18815,14 @@ ${GUEST_UI_LOOK_CSS}`;
       const sp = splitPath(r.path);
       body.appendChild(h(
         "button",
-        { class: "svc-card" + (fileSelPath === r.path ? " svc-on" : ""), type: "button", title: r.path, onClick: () => selectFileView(r.path) },
-        h("div", { class: "svc-card-meta" }, h("span", { class: "svc-card-path", title: r.path }, sp.name), h("span", { class: "svc-when", title: "\u4E0A\u6B21\u67E5\u770B\uFF1A" + fullTime(r.ts) }, smartWhen(r.ts))),
-        h("div", { class: "svc-card-meta" }, h("span", { class: "svc-dir", title: sp.parent }, sp.parent))
+        { class: "svc-card" + (fileSelPath === r.path ? " svc-on" : ""), type: "button", title: `${r.path} \xB7 \u4E0A\u6B21\u67E5\u770B\uFF1A${fullTime(r.ts)}`, onClick: () => selectFileView(r.path) },
+        h(
+          "div",
+          { class: "svc-card-meta" },
+          h("span", { class: "svc-card-path", title: r.path }, sp.name),
+          h("span", { class: "svc-when", title: "\u4E0A\u6B21\u67E5\u770B\uFF1A" + fullTime(r.ts) }, smartWhen(r.ts)),
+          h("span", { class: "svc-dir", title: sp.parent }, sp.parent)
+        )
       ));
     }
   }
@@ -18780,10 +18871,12 @@ ${GUEST_UI_LOOK_CSS}`;
   function buildChrome() {
     root.innerHTML = "";
     const header = h("div", { class: "svc-header" });
+    syncResponsiveClass();
+    window.addEventListener("resize", syncResponsiveClass);
     const tabsEl = h("div", { class: "svc-header-tabs" });
     header.appendChild(tabsEl);
     header.appendChild(h("span", { class: "svc-header-info", title: SCOPE_TEXT }, infoIcon()));
-    editsLayoutSeg = h("div", { class: "svc-seg", style: "display:none", role: "group", title: "\u53D8\u66F4\u8BE6\u60C5\u663E\u793A\u4F4D\u7F6E" });
+    editsLayoutSeg = h("div", { class: "svc-seg svc-layoutseg", style: "display:none", role: "group", title: "\u53D8\u66F4\u8BE6\u60C5\u663E\u793A\u4F4D\u7F6E" });
     for (const m of [{ id: "side", label: "\u8BE6\u60C5\u5728\u53F3" }, { id: "bottom", label: "\u8BE6\u60C5\u5728\u4E0B" }]) {
       editsLayoutSeg.appendChild(h("button", {
         class: "svc-btn" + (editsLayout === m.id ? " svc-on" : ""),
@@ -18798,13 +18891,13 @@ ${GUEST_UI_LOOK_CSS}`;
       }, m.label));
     }
     header.appendChild(editsLayoutSeg);
-    header.appendChild(h("div", { style: "flex:1" }));
+    header.appendChild(h("div", { class: "svc-hspace", style: "flex:1" }));
     headerDirEl = h("span", { class: "svc-header-dir", title: dir ?? "" });
     headerDirEl.appendChild(h("span", { class: "svc-header-dir-label" }, "\u5DE5\u4F5C\u533A"));
     headerDirEl.appendChild(h("span", { class: "svc-header-dir-val" }, dir ?? "\uFF08\u65E0\u5DE5\u7A0B\u76EE\u5F55\uFF09"));
     header.appendChild(headerDirEl);
-    header.appendChild(h("button", { class: "svc-btn", type: "button", title: "\u8BBE\u7F6E\uFF08\u5B57\u4F53/\u7F29\u653E/\u9ED8\u8BA4\u504F\u597D\uFF09", style: "display:inline-flex;align-items:center;gap:5px;padding:4px 10px", onClick: toggleSettings }, gearIcon(), "\u8BBE\u7F6E"));
-    refreshBtnEl = h("button", { class: "svc-btn", type: "button", title: "\u5237\u65B0\u5F53\u524D\u89C6\u56FE", style: "display:inline-flex;align-items:center;gap:5px;padding:4px 10px", onClick: () => refreshActiveView() }, refreshIcon(), refreshLabelEl = h("span", null, "\u5237\u65B0"));
+    header.appendChild(h("button", { class: "svc-btn svc-actbtn", type: "button", title: "\u8BBE\u7F6E\uFF08\u5B57\u4F53/\u7F29\u653E/\u9ED8\u8BA4\u504F\u597D\uFF09", style: "display:inline-flex;align-items:center;gap:5px;padding:4px 10px", onClick: toggleSettings }, gearIcon(), h("span", null, "\u8BBE\u7F6E")));
+    refreshBtnEl = h("button", { class: "svc-btn svc-actbtn", type: "button", title: "\u5237\u65B0\u5F53\u524D\u89C6\u56FE", style: "display:inline-flex;align-items:center;gap:5px;padding:4px 10px", onClick: () => refreshActiveView() }, refreshIcon(), refreshLabelEl = h("span", null, "\u5237\u65B0"));
     header.appendChild(refreshBtnEl);
     root.appendChild(header);
     editsWrap = h("div", { class: "svc-page" });
@@ -18874,6 +18967,27 @@ ${GUEST_UI_LOOK_CSS}`;
       paintFileRight();
     }
   }
+  var installedFontsPromise = null;
+  function ensureInstalledFonts() {
+    if (!installedFontsPromise) installedFontsPromise = svc("/fonts", {}).then((r) => Array.isArray(r.fonts) ? r.fonts : []).catch(() => []);
+    return installedFontsPromise;
+  }
+  var fontDatalists = /* @__PURE__ */ new Map();
+  function attachFontDatalist(input, id) {
+    input.setAttribute("list", id);
+    input.setAttribute("autocomplete", "off");
+    input.setAttribute("spellcheck", "false");
+    let dl = fontDatalists.get(id);
+    if (!dl) {
+      dl = h("datalist", { id });
+      document.body.appendChild(dl);
+      fontDatalists.set(id, dl);
+      const list2 = dl;
+      void ensureInstalledFonts().then((fonts) => {
+        for (const f of fonts) list2.appendChild(h("option", { value: f }));
+      });
+    }
+  }
   var themeSans = "";
   var themeMono = "";
   var uiFontOverride = "";
@@ -18896,11 +19010,20 @@ ${GUEST_UI_LOOK_CSS}`;
     const el2 = document.documentElement;
     const sansBase = uiFontOverride || themeSans || "-apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui";
     const monoBase = codeFontOverride || (themeMono ? themeMono.replace(/,\s*monospace\s*$/i, ', "Cascadia Mono", Consolas, monospace') : "Consolas, Menlo");
-    el2.style.fontFamily = normalizeFontStack(sansBase, "sans-serif");
-    el2.style.setProperty("--svc-mono", normalizeFontStack(monoBase, "monospace"));
+    const sans = normalizeFontStack(sansBase, "sans-serif");
+    el2.style.fontFamily = sans;
+    document.body.style.fontFamily = sans;
+    const mono2 = normalizeFontStack(monoBase, "monospace");
+    el2.style.setProperty("--svc-mono", mono2);
+    dbg("apply-fonts", { ui: uiFontOverride, code: codeFontOverride, mono: mono2.slice(0, 120) });
   }
   function applyZoom() {
     document.body.style.zoom = String(uiZoom / 100);
+    syncResponsiveClass();
+  }
+  function syncResponsiveClass() {
+    const w = document.body.clientWidth;
+    document.body.classList.toggle("svc-narrow", w > 0 && w < 640);
   }
   function applyCjkFontFallback(ctx) {
     try {

@@ -557,7 +557,11 @@ function paintDetail(host: HTMLElement, model: DetailModel, repaint: () => void,
   head.appendChild(line1); head.appendChild(line2);
 
   if (model.files.length === 0) {
-    body.appendChild(h("div", { class: "svc-empty" }, h("div", null, h("div", { style: "font-weight:600;margin-bottom:6px" }, model.title), model.note ?? "没有可显示的差异。")));
+    body.appendChild(h("div", { class: "svc-empty" },
+      h("div", { class: "svc-empty-box" },
+        emptyIcon(),
+        h("div", { class: "svc-empty-title" }, model.title),
+        h("div", { class: "svc-empty-note" }, model.note ?? "没有可显示的差异。"))));
     return;
   }
   const stats = statsOf(model.files);
@@ -570,8 +574,11 @@ function paintDetail(host: HTMLElement, model: DetailModel, repaint: () => void,
     line1.appendChild(h("button", { class: "svc-btn svc-navbtn", type: "button", title: "下一个文件 (↓)", disabled: idx >= total - 1, onClick: () => onNav?.(idx + 1) }, "↓"));
     line1.appendChild(h("span", { class: "svc-pos" }, `${idx + 1} / ${total}`));
   }
-  line1.appendChild(h("span", { class: "svc-head-path", title: model.title }, multi && total <= FILE_LIST_MIN ? `${model.title}  ·  ${total} 个文件` : model.title));
-  if (stats.added || stats.deleted) line1.appendChild(h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + stats.added), h("span", { class: "svc-stat-del" }, "−" + stats.deleted)));
+  // 单文件时路径与统计由下方文件卡承载，头部只留视图控件（重复展示=多一层边线噪音）
+  if (total > 1) {
+    line1.appendChild(h("span", { class: "svc-head-path", title: model.title }, multi && total <= FILE_LIST_MIN ? `${model.title}  ·  ${total} 个文件` : model.title));
+    if (stats.added || stats.deleted) line1.appendChild(h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + stats.added), h("span", { class: "svc-stat-del" }, "−" + stats.deleted)));
+  }
   seg(line1, [
     { label: "并排", on: model.split && !prefs.full, onClick: () => { prefs.split = true; prefs.full = false; repaint(); } },
     { label: "统一", on: !model.split && !prefs.full, onClick: () => { prefs.split = false; prefs.full = false; repaint(); } },
@@ -688,6 +695,18 @@ function childSuffix(e: AnyRecord): string {
   if (a) label += `（${a}）`;
   return label;
 }
+// 子会话胶囊：文本=子代理名称（agent 字段，缺省"子代理"），悬停=完整描述。
+// 空串=主会话条目（无胶囊）
+function childTagEl(e: AnyRecord): HTMLElement | null {
+  const full = childSuffix(e);
+  if (!full) return null;
+  const name = typeof e.agent === "string" && e.agent ? e.agent : "子代理";
+  return h("span", { class: "svc-childtag", title: full.replace(/^ · /, "") }, name);
+}
+function childAgentName(e: AnyRecord): string | null {
+  if (!(e.sessionId && sessionId && String(e.sessionId) !== sessionId)) return null;
+  return typeof e.agent === "string" && e.agent ? e.agent : "子代理";
+}
 let editsSeq = 0;
 let editsSelected: number | null = null;
 let editsFilter = "";
@@ -760,9 +779,25 @@ function statusBadge(item: string): { letter: string; cls: string } {
     default: return { letter: "?", cls: "Q" };
   }
 }
-function searchIcon(): SVGSVGElement {
+// 空态图标：文件 + 变更符号（弱化呈现，配 svc-empty-box）
+function emptyIcon(): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
+  const el = document.createElementNS(ns, "svg");
+  el.setAttribute("viewBox", "0 0 24 24");
+  el.setAttribute("width", "26");
+  el.setAttribute("height", "26");
+  el.setAttribute("fill", "none");
+  el.setAttribute("stroke", "currentColor");
+  el.setAttribute("stroke-width", "1.5");
+  el.setAttribute("stroke-linecap", "round");
+  el.setAttribute("stroke-linejoin", "round");
+  const p = document.createElementNS(ns, "path");
+  p.setAttribute("d", "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z M14 3v5h5 M9.5 15h5 M12 12.5v5");
+  el.appendChild(p);
+  return el;
+}
+function searchIcon(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";  const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("width", "14"); svg.setAttribute("height", "14");
   svg.setAttribute("fill", "none"); svg.setAttribute("stroke", "currentColor"); svg.setAttribute("stroke-width", "2");
   svg.setAttribute("stroke-linecap", "round"); svg.setAttribute("stroke-linejoin", "round");
@@ -877,11 +912,23 @@ function rightPanel(right: HTMLElement): { head: HTMLElement; body: HTMLElement 
   right.appendChild(head); right.appendChild(body);
   return { head, body };
 }
-function groupedCards(container: HTMLElement, groups: Array<{ title: string; cards: HTMLElement[] }>) {
+// 分组折叠：组头可点击展开/收起（历史组一击可达，不必长滚动）。
+// 默认首组无条件展开（最新内容直接可见），其余收起；用户点过的组记住显式状态
+const groupCollapsedState = new Map<string, boolean>();
+function groupedCards(container: HTMLElement, scope: string, groups: Array<{ key: string; title: string; cards: HTMLElement[]; badge?: HTMLElement | null }>, onToggle: () => void, expandAll = false) {
+  let first = true;
   for (const g of groups) {
     if (g.cards.length === 0) continue;
-    container.appendChild(h("div", { class: "svc-dayhead" }, g.title));
-    for (const c of g.cards) container.appendChild(c);
+    const k = scope + ":" + g.key;
+    // 搜索时强制展开全部命中组（匹配项不能藏在折叠组里）；否则按记忆状态，默认首组展开
+    const collapsed = expandAll ? false : (groupCollapsedState.get(k) ?? !first);
+    container.appendChild(h("div", { class: "svc-dayhead svc-dayhead-tgl", role: "button", title: collapsed ? "展开这一组" : "收起这一组", onClick: () => { groupCollapsedState.set(k, !collapsed); onToggle(); } },
+      h("span", { class: "svc-chev" + (collapsed ? " svc-chev-off" : "") }, "▾"),
+      h("span", { class: "svc-dayhead-title" }, g.title),
+      g.badge ?? null,
+      h("span", { class: "svc-dayhead-cnt" }, String(g.cards.length))));
+    if (!collapsed) for (const c of g.cards) container.appendChild(c);
+    first = false;
   }
 }
 // body 的滚动保持值：优先 dataset.keep（leftPanel 重建时携带的旧位置，消费一次即删）
@@ -1149,7 +1196,7 @@ function paintEditsLeft() {
   head.appendChild(searchBox(editsFilter, "搜索文件 / 工具…", (v) => { editsFilter = v; paintEditsBody(); if (editsGroupBy === "file") paintEditsFileRight(); else if (editsGroupBy === "turn") paintEditsTurnRight(); }));
   head.appendChild(h("span", { class: "svc-pos", title: "记录数", "data-edits-count": "1" }, String((editsEntries ?? []).length)));
   // 过滤/分组工具行：分组方式（时间/类型/文件）+ 类型过滤 + 日期过滤 + 位置过滤
-  const bar = h("div", { style: "flex:1 1 100%;display:flex;gap:6px;flex-wrap:wrap;align-items:center;min-width:0" });
+  const bar = h("div", { style: "flex:1 1 100%;display:flex;gap:4px;flex-wrap:wrap;align-items:center;min-width:0" });
   // 重新分组后右栏也要跟着切换视图；改过滤条件时按文件模式的轮次回放要同步刷新
   const refilter = (apply: () => void) => { apply(); paintEditsLeft(); if (editsGroupBy === "file") paintEditsFileRight(); else if (editsGroupBy === "turn") paintEditsTurnRight(); };
   seg(bar, [
@@ -1203,10 +1250,14 @@ function paintEditsBody() {
     const badge = e.deleted ? { letter: "D", cls: "D" } : e.tool === "write" ? { letter: "A", cls: "A" } : e.tool === "edit" ? { letter: "M", cls: "M" } : { letter: "R", cls: "R" };
     const parsed = filesOfEdit(i);
     const st = parsed.length ? statsOf(parsed) : { added: 0, deleted: 0 };
-    const child = childSuffix(e);
-    return h("button", { class: "svc-card" + (editsSelected === i ? " svc-on" : ""), type: "button", "data-i": String(i), onClick: () => selectEdit(i) },
-      h("div", { class: "svc-card-meta" }, h("span", { class: "svc-act svc-act-" + badge.cls }, badge.letter), h("span", { class: "svc-card-path", title: files[0] ?? "" }, nameText), h("span", { class: "svc-when", title: fullTime(Number(e.ts)) }, smartWhen(Number(e.ts)))),
-      h("div", { class: "svc-card-meta" }, h("span", null, `${e.tool}${child}`), parsed.length ? statSpan(st.added, st.deleted) : h("span", null, e.deleted ? "已删除" : "无 diff"), h("span", { class: "svc-dir", title: sp.parent }, sp.parent)));
+    // 单行卡：徽标 + 文件名 + 子会话标记 + 统计 + 时间；工具名/目录退到悬停提示
+    return h("button", { class: "svc-card" + (editsSelected === i ? " svc-on" : ""), type: "button", "data-i": String(i), title: `${e.tool} · ${fullTime(Number(e.ts))}${files.length > 1 ? ` · 共 ${files.length} 个文件` : ""}${sp.parent ? ` · ${sp.parent}` : ""}`, onClick: () => selectEdit(i) },
+      h("div", { class: "svc-card-meta" },
+        h("span", { class: "svc-act svc-act-" + badge.cls }, badge.letter),
+        h("span", { class: "svc-card-path", title: files[0] ?? "" }, nameText),
+        childTagEl(e),
+        parsed.length ? statSpan(st.added, st.deleted) : (e.deleted ? h("span", { class: "svc-note", style: "padding:0" }, "已删除") : null),
+        h("span", { class: "svc-when", title: fullTime(Number(e.ts)) }, smartWhen(Number(e.ts)))));
   };
   if (editsGroupBy === "file") {
     // 按文件分组：一个文件一张卡片（跨轮次合并，显示轮数与累计统计），点击右侧按轮次回放
@@ -1229,24 +1280,34 @@ function paintEditsBody() {
       const first = edits[idxs[0]];
       const kind0 = editKind(first);
       const act = kind0 === "add" ? { cls: "A", letter: "A" } : kind0 === "del" ? { cls: "D", letter: "D" } : { cls: "M", letter: "M" };
-      body.appendChild(h("button", { class: "svc-card" + (fileSelKey === key ? " svc-on" : ""), type: "button", "data-f": key, onClick: () => { fileSelKey = key; editsSelected = null; paintEditsBody(); paintEditsFileRight(); } },
-        h("div", { class: "svc-card-meta" }, h("span", { class: "svc-act svc-act-" + act.cls }, act.letter), h("span", { class: "svc-card-path", title: key }, sp.name), h("span", { class: "svc-when", title: fullTime(Number(first.ts)) }, idxs.length + " 轮")),
-        h("div", { class: "svc-card-meta" }, (added || deleted) ? statSpan(added, deleted) : h("span", null, "无 diff"), h("span", { class: "svc-dir", title: sp.parent }, sp.parent))));
+      const agents = Array.from(new Set(idxs.map((i) => childAgentName(edits[i])).filter((x) => !!x))) as string[];
+      body.appendChild(h("button", { class: "svc-card" + (fileSelKey === key ? " svc-on" : ""), type: "button", "data-f": key, title: `${fullTime(Number(first.ts))} 起 · 共 ${idxs.length} 轮修改${sp.parent ? ` · ${sp.parent}` : ""}`, onClick: () => { fileSelKey = key; editsSelected = null; paintEditsBody(); paintEditsFileRight(); } },
+        h("div", { class: "svc-card-meta" },
+          h("span", { class: "svc-act svc-act-" + act.cls }, act.letter),
+          h("span", { class: "svc-card-path", title: key }, sp.name),
+          agents.length ? h("span", { class: "svc-childtag", title: "子会话参与：" + agents.join("、") }, agents.join("、")) : null,
+          h("span", { class: "svc-pos" }, idxs.length + " 轮"),
+          (added || deleted) ? statSpan(added, deleted) : null,
+          h("span", { class: "svc-dir", title: sp.parent }, sp.parent))));
     }
   } else if (editsGroupBy === "type") {
     // 按修改类型分组：修改（edit）→ 新增（write）→ 其他
     const kindLabel: Record<string, string> = { edit: "修改", add: "新增", del: "删除", other: "其他" };
-    const groups: Array<{ title: string; cards: HTMLElement[] }> = [];
+    const groups: Array<{ key: string; title: string; cards: HTMLElement[] }> = [];
     for (const k of ["edit", "add", "del", "other"]) {
       const idx = shown.filter((i) => editKind(edits[i]) === k);
       if (idx.length === 0) continue;
-      groups.push({ title: `${kindLabel[k]}（${idx.length}）`, cards: idx.map(makeCard) });
+      groups.push({ key: k, title: kindLabel[k], cards: idx.map(makeCard) });
     }
-    groupedCards(body, groups);
+    groupedCards(body, "type", groups, paintEditsBody, !!editsFilter.trim());
   } else if (editsGroupBy === "turn") {
-    // 按轮次分组：一个回合一张卡片（第N轮 + 条数 + 类型摘要 + 统计），点击右侧整体回放
+    // 按轮次分组：一个回合一张卡片（第N轮 + 条数 + 类型摘要 + 统计），点击右侧整体回放；
+    // 回合按"天"归入折叠分组——长会话百余轮时历史天一击可达
     const turns = buildEditsTurns(edits, shown);
     const nums = buildTurnNumbers(edits);
+    const dayGroups: Array<{ key: string; title: string; cards: HTMLElement[]; badge?: HTMLElement | null }> = [];
+    const dayIndex = new Map<string, { key: string; title: string; cards: HTMLElement[]; badge?: HTMLElement | null }>();
+    const dayAgentSets = new Map<string, Set<string>>();
     for (const t of turns) {
       const idxs = t.idxs;
       const first = edits[idxs[0]], last = edits[idxs[idxs.length - 1]];
@@ -1262,20 +1323,37 @@ function paintEditsBody() {
         ? `${smartWhen(Number(last.ts))} – ${fullTime(Number(first.ts)).slice(11, 16)}`
         : smartWhen(Number(first.ts));
       const child = childSuffix(first); // 子代理回合带上派发描述与代理类型
-      body.appendChild(h("button", { class: "svc-card" + (turnSelKey === t.key ? " svc-on" : ""), type: "button", "data-t": t.key, title: `第 ${num} 轮 · ${fullTime(Number(last.ts))} – ${fullTime(Number(first.ts))}`, onClick: () => { turnSelKey = t.key; editsSelected = null; editsActiveFile = 0; paintEditsBody(); paintEditsTurnRight(); } },
-        h("div", { class: "svc-card-meta" }, h("span", { class: "svc-card-path", title: kindText }, `第 ${num} 轮 · ${idxs.length} 条改动 · ${fileCount} 文件`), h("span", { class: "svc-when", title: timeRange }, smartWhenSec(Number(first.ts)))),
-        h("div", { class: "svc-card-meta" }, h("span", null, kindText + child), (added || deleted) ? statSpan(added, deleted) : null)));
+      const card = h("button", { class: "svc-card" + (turnSelKey === t.key ? " svc-on" : ""), type: "button", "data-t": t.key, title: `第 ${num} 轮 · ${fullTime(Number(last.ts))} – ${fullTime(Number(first.ts))}${kindText ? ` · ${kindText}` : ""}${child}`, onClick: () => { turnSelKey = t.key; editsSelected = null; editsActiveFile = 0; paintEditsBody(); paintEditsTurnRight(); } },
+        h("div", { class: "svc-card-meta" },
+          h("span", { class: "svc-card-path", title: kindText }, `第 ${num} 轮 · ${idxs.length} 条 · ${fileCount} 文件`),
+          childTagEl(first),
+          (added || deleted) ? statSpan(added, deleted) : null,
+          h("span", { class: "svc-when", title: timeRange }, smartWhenSec(Number(first.ts)))));
+      const d = new Date(Number(first.ts));
+      const dk = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      let g = dayIndex.get(dk);
+      if (!g) { g = { key: dk, title: dayKey(Number(first.ts)), cards: [], badge: null }; dayIndex.set(dk, g); dayGroups.push(g); }
+      g.cards.push(card);
+      const ag = childAgentName(first);
+      if (ag) { let set = dayAgentSets.get(dk); if (!set) { set = new Set(); dayAgentSets.set(dk, set); } set.add(ag); }
     }
+    // 天级组头胶囊：聚合全天参与的子代理名称（逐轮覆写会丢较新的子代理且误导）
+    for (const g of dayGroups) {
+      const set = dayAgentSets.get(g.key);
+      if (set && set.size > 0) { const list = Array.from(set); g.badge = h("span", { class: "svc-childtag", title: "含子会话回合：" + list.join("、") }, list.join("、")); }
+    }
+    groupedCards(body, "turn", dayGroups, paintEditsBody, !!editsFilter.trim());
   } else {
-    // group by day, newest first (journal is already newest-first)
-    const groups: Array<{ title: string; cards: HTMLElement[] }> = [];
+    // group by day, newest first (journal is already newest-first)；键用日历日（跨午夜折叠态不错位）
+    const groups: Array<{ key: string; title: string; cards: HTMLElement[] }> = [];
     for (const i of shown) {
-      const day = dayKey(Number(edits[i].ts));
-      let g = groups.find((x) => x.title === day);
-      if (!g) { g = { title: day, cards: [] }; groups.push(g); }
+      const d = new Date(Number(edits[i].ts));
+      const dk = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      let g = groups.find((x) => x.key === dk);
+      if (!g) { g = { key: dk, title: dayKey(Number(edits[i].ts)), cards: [] }; groups.push(g); }
       g.cards.push(makeCard(i));
     }
-    groupedCards(body, groups);
+    groupedCards(body, "time", groups, paintEditsBody, !!editsFilter.trim());
   }
   if (pendingLeftScroll != null) {
     const t = pendingLeftScroll;
@@ -1384,7 +1462,7 @@ function paintEditsRight() {
   if (editsSelected == null || !editsEntries || !editsEntries[editsSelected]) {
     detailNav = null;
     const { body } = rightPanel(editsRight);
-    body.appendChild(h("div", { class: "svc-empty" }, (editsLayout === "bottom" ? "在上方" : "在左侧") + "选择一条改动记录，这里显示它的 diff"));
+    body.appendChild(h("div", { class: "svc-empty" }, (editsLayout === "bottom" || document.body.classList.contains("svc-narrow") ? "在上方" : "在左侧") + "选择一条改动记录，这里显示它的 diff"));
     return;
   }
   const i = editsSelected;
@@ -1405,7 +1483,7 @@ function paintEditsFileRight() {
   detailNav = null;
   const { head, body } = rightPanel(editsRight);
   if (!fileSelKey) {
-    body.appendChild(h("div", { class: "svc-empty" }, (editsLayout === "bottom" ? "在上方" : "在左侧") + "选择一个文件，这里按修改轮次回放它的每次变更"));
+    body.appendChild(h("div", { class: "svc-empty" }, (editsLayout === "bottom" || document.body.classList.contains("svc-narrow") ? "在上方" : "在左侧") + "选择一个文件，这里按修改轮次回放它的每次变更"));
     return;
   }
   const edits = editsEntries ?? [];
@@ -1551,7 +1629,7 @@ function paintWcBody() {
   if (wcTruncated) body.appendChild(h("div", { class: "svc-note" }, "改动过多，仅显示前 500 条。"));
   const normItem = (item: string) => (item === "unversioned" ? "added" : item === "missing" ? "deleted" : item);
   const order = ["modified", "added", "deleted", "replaced", "conflicted"];
-  const groups: Array<{ title: string; cards: HTMLElement[] }> = [];
+  const groups: Array<{ key: string; title: string; cards: HTMLElement[] }> = [];
   const labelOf: Record<string, string> = { modified: "修改", added: "新增", deleted: "删除", replaced: "替换", conflicted: "冲突" };
   for (const item of order) {
     const cards: HTMLElement[] = [];
@@ -1561,12 +1639,12 @@ function paintWcBody() {
       const b = statusBadge(kind);
       const sp = splitPath(relTo(en.path, wcDir));
       const k = wcEntries!.indexOf(en);
-      cards.push(h("button", { class: "svc-card" + (wcSelected === en.path ? " svc-on" : ""), type: "button", "data-k": String(k), title: en.path, onClick: () => openWcFileDiff(en.path) },
+      cards.push(h("button", { class: "svc-card" + (wcSelected === en.path ? " svc-on" : ""), type: "button", "data-k": String(k), title: `${en.path} · ${labelOf[item] ?? kind}`, onClick: () => openWcFileDiff(en.path) },
         h("div", { class: "svc-card-meta" }, h("span", { class: "svc-act svc-act-" + b.cls }, b.letter), h("span", { class: "svc-card-path" }, sp.name), h("span", { class: "svc-dir", title: sp.parent }, sp.parent))));
     }
-    if (cards.length) groups.push({ title: `${labelOf[item]}（${cards.length}）`, cards });
+    if (cards.length) groups.push({ key: item, title: labelOf[item], cards });
   }
-  groupedCards(body, groups);
+  groupedCards(body, "wc", groups, paintWcBody, !!wcFilter.trim());
   if (pendingWcLeftScroll != null) {
     const t = pendingWcLeftScroll;
     pendingWcLeftScroll = null;
@@ -1687,30 +1765,12 @@ function buildSettingsInto(host: HTMLElement) {
     return row;
   };
   const rebuild = () => buildSettingsInto(host);
-  // 已安装字体下拉（服务端枚举注册表，面板生命周期内缓存）：选中即替换输入框并生效
-  let installedFontsPromise: Promise<string[]> | null = null;
-  const ensureInstalledFonts = (): Promise<string[]> => {
-    if (!installedFontsPromise) installedFontsPromise = svc<{ fonts?: string[] }>("/fonts", {}).then((r) => (Array.isArray(r.fonts) ? r.fonts : [])).catch(() => []);
-    return installedFontsPromise;
-  };
-  const fontPicker = (input: HTMLInputElement, hintEl: HTMLElement, apply: (v: string) => void): HTMLElement => {
-    const sel = h("select", {
-      style: "flex:none;width:auto;box-sizing:border-box;border:1px solid var(--svc-line);background:transparent;color:inherit;border-radius:7px;padding:5px 8px;font:inherit;font-size:12px;max-width:45%",
-      title: "从本机已安装字体中选择（选中即替换输入框）",
-      onChange: (e: Event) => {
-        const v = (e.target as HTMLSelectElement).value;
-        (e.target as HTMLSelectElement).selectedIndex = 0;
-        if (!v) return;
-        input.value = v;
-        apply(v);
-        hintEl.textContent = fontInstallHint(v);
-      },
-    }, h("option", { value: "" }, "选择已安装字体填入…"));
-    void ensureInstalledFonts().then((fonts) => {
-      for (const f of fonts) sel.appendChild(h("option", { value: f }, f));
-      (sel.firstChild as HTMLOptionElement).textContent = fonts.length > 0 ? "选择已安装字体填入…（" + fonts.length + "）" : "未获取到已安装字体";
-    });
-    return sel;
+  // 手输/点选字体后同步上方"跟随 Chamber / 自定义"高亮（不 rebuild 以免丢输入焦点）
+  const syncFontSeg = (row: HTMLElement, isCustom: boolean) => {
+    const segEl = row.querySelector(".svc-seg");
+    if (!segEl) return;
+    const btns = Array.from(segEl.children) as HTMLElement[];
+    btns.forEach((b, i) => { const on = (i === 1) === isCustom; b.classList.toggle("svc-on", on); b.setAttribute("aria-pressed", on ? "true" : "false"); });
   };
 
   // —— 界面字体 ——
@@ -1719,15 +1779,14 @@ function buildSettingsInto(host: HTMLElement) {
     { label: "跟随 Chamber", on: uiFontOverride === "", onClick: () => { uiFontOverride = ""; saveSettingsPref("uiFontOverride", ""); applyFonts(); rebuild(); } },
     { label: "自定义", on: uiFontOverride !== "", onClick: () => { if (uiFontOverride === "") uiFontOverride = "Segoe UI"; saveSettingsPref("uiFontOverride", uiFontOverride); applyFonts(); rebuild(); } },
   ]);
-  const uiInput = h("input", { style: inputStyle, maxlength: 100, placeholder: "字体栈，逗号分隔，如：Noto Sans SC, Segoe UI", value: uiFontOverride, onInput: (e: Event) => { uiFontOverride = (e.target as HTMLInputElement).value; saveSettingsPref("uiFontOverride", uiFontOverride); applyFonts(); uiHintEl.textContent = fontInstallHint(uiFontOverride); } });
-  const uiHintEl = h("div", { class: "svc-set-hint" }, fontInstallHint(uiFontOverride));
-  const uiApply = (v: string) => { uiFontOverride = v; saveSettingsPref("uiFontOverride", v); applyFonts(); uiHintEl.textContent = fontInstallHint(v); };
   const uiRow = h("div", { class: "svc-set-row" });
-  uiRow.appendChild(fontPicker(uiInput, uiHintEl, uiApply));
+  const uiInput = h("input", { style: inputStyle, maxLength: 100, placeholder: "输入字体名可搜索本机字体（如：YaHei），或直接输入字体栈", value: uiFontOverride, onInput: (e: Event) => { uiFontOverride = (e.target as HTMLInputElement).value; saveSettingsPref("uiFontOverride", uiFontOverride); applyFonts(); uiHintEl.textContent = fontInstallHint(uiFontOverride); syncFontSeg(uiRow, uiFontOverride !== ""); } });
+  attachFontDatalist(uiInput, "svc-fonts-ui");
+  const uiHintEl = h("div", { class: "svc-set-hint" }, fontInstallHint(uiFontOverride));
   uiRow.appendChild(uiInput);
   uiBlock.appendChild(uiRow);
   uiBlock.appendChild(uiHintEl);
-  uiBlock.appendChild(h("div", { class: "svc-set-hint" }, "用逗号分隔备用字体（整体最多 100 字符）。中文字体会在保存时自动补入回退链，无需手写。"));
+  uiBlock.appendChild(h("div", { class: "svc-set-hint" }, "输入即过滤本机已安装字体（点选填入）；也可手输逗号分隔的备用字体栈（整体最多 100 字符）。中文字体会自动补入回退链，无需手写。"));
 
   // —— 代码字体 ——
   const codeBlock = block("代码字体");
@@ -1735,11 +1794,10 @@ function buildSettingsInto(host: HTMLElement) {
     { label: "跟随 Chamber", on: codeFontOverride === "", onClick: () => { codeFontOverride = ""; saveSettingsPref("codeFontOverride", ""); applyFonts(); rebuild(); } },
     { label: "自定义", on: codeFontOverride !== "", onClick: () => { if (codeFontOverride === "") codeFontOverride = "Consolas"; saveSettingsPref("codeFontOverride", codeFontOverride); applyFonts(); rebuild(); } },
   ]);
-  const codeInput = h("input", { style: inputStyle, maxlength: 100, placeholder: "字体栈，逗号分隔，如：Maple Mono NF CN, Consolas", value: codeFontOverride, onInput: (e: Event) => { codeFontOverride = (e.target as HTMLInputElement).value; saveSettingsPref("codeFontOverride", codeFontOverride); applyFonts(); codeHintEl.textContent = fontInstallHint(codeFontOverride); } });
-  const codeHintEl = h("div", { class: "svc-set-hint" }, fontInstallHint(codeFontOverride));
-  const codeApply = (v: string) => { codeFontOverride = v; saveSettingsPref("codeFontOverride", v); applyFonts(); codeHintEl.textContent = fontInstallHint(v); };
   const codeRow = h("div", { class: "svc-set-row" });
-  codeRow.appendChild(fontPicker(codeInput, codeHintEl, codeApply));
+  const codeInput = h("input", { style: inputStyle, maxLength: 100, placeholder: "输入字体名可搜索本机字体（如：Maple），或直接输入字体栈", value: codeFontOverride, onInput: (e: Event) => { codeFontOverride = (e.target as HTMLInputElement).value; saveSettingsPref("codeFontOverride", codeFontOverride); applyFonts(); codeHintEl.textContent = fontInstallHint(codeFontOverride); syncFontSeg(codeRow, codeFontOverride !== ""); } });
+  attachFontDatalist(codeInput, "svc-fonts-code");
+  const codeHintEl = h("div", { class: "svc-set-hint" }, fontInstallHint(codeFontOverride));
   codeRow.appendChild(codeInput);
   codeBlock.appendChild(codeRow);
   codeBlock.appendChild(codeHintEl);
@@ -2153,9 +2211,12 @@ function paintFileResults() {
 }
 function fileResultRow(path: string, size: number, mtime: number): HTMLElement {
   const sp = splitPath(path);
-  return h("button", { class: "svc-card" + (fileSelPath === path ? " svc-on" : ""), type: "button", title: path, onClick: () => selectFileView(path) },
-    h("div", { class: "svc-card-meta" }, h("span", { class: "svc-card-path", title: path }, sp.name), h("span", { class: "svc-when" }, fmtSize(size))),
-    h("div", { class: "svc-card-meta" }, h("span", { class: "svc-when", title: fullTime(mtime) }, smartWhen(mtime)), h("span", { class: "svc-dir", title: sp.parent }, sp.parent)));
+  return h("button", { class: "svc-card" + (fileSelPath === path ? " svc-on" : ""), type: "button", title: `${path} · ${fullTime(mtime)}`, onClick: () => selectFileView(path) },
+    h("div", { class: "svc-card-meta" },
+      h("span", { class: "svc-card-path", title: path }, sp.name),
+      h("span", { class: "svc-pos" }, fmtSize(size)),
+      h("span", { class: "svc-when", title: fullTime(mtime) }, smartWhen(mtime)),
+      h("span", { class: "svc-dir", title: sp.parent }, sp.parent)));
 }
 function paintRecentsInto(body: HTMLElement, recents: Array<{ path: string; ts: number }>, q: string) {
   if (recents.length === 0) return;
@@ -2169,9 +2230,11 @@ function paintRecentsInto(body: HTMLElement, recents: Array<{ path: string; ts: 
   body.appendChild(head);
   for (const r of recents) {
     const sp = splitPath(r.path);
-    body.appendChild(h("button", { class: "svc-card" + (fileSelPath === r.path ? " svc-on" : ""), type: "button", title: r.path, onClick: () => selectFileView(r.path) },
-      h("div", { class: "svc-card-meta" }, h("span", { class: "svc-card-path", title: r.path }, sp.name), h("span", { class: "svc-when", title: "上次查看：" + fullTime(r.ts) }, smartWhen(r.ts))),
-      h("div", { class: "svc-card-meta" }, h("span", { class: "svc-dir", title: sp.parent }, sp.parent))));
+    body.appendChild(h("button", { class: "svc-card" + (fileSelPath === r.path ? " svc-on" : ""), type: "button", title: `${r.path} · 上次查看：${fullTime(r.ts)}`, onClick: () => selectFileView(r.path) },
+      h("div", { class: "svc-card-meta" },
+        h("span", { class: "svc-card-path", title: r.path }, sp.name),
+        h("span", { class: "svc-when", title: "上次查看：" + fullTime(r.ts) }, smartWhen(r.ts)),
+        h("span", { class: "svc-dir", title: sp.parent }, sp.parent))));
   }
 }
 function paintFileRight() {
@@ -2212,11 +2275,13 @@ function buildChrome() {
   root.innerHTML = "";
   // 顶部一行：页签 + ⓘ 范围说明（悬停） + 路径芯片 + 刷新
   const header = h("div", { class: "svc-header" });
+  syncResponsiveClass();
+  window.addEventListener("resize", syncResponsiveClass);
   const tabsEl = h("div", { class: "svc-header-tabs" });
   header.appendChild(tabsEl);
   header.appendChild(h("span", { class: "svc-header-info", title: SCOPE_TEXT }, infoIcon()));
   // 「AI 每次改动」页签专用：详情位置切换（左右分栏 / 上下分栏），仅该页签可见
-  editsLayoutSeg = h("div", { class: "svc-seg", style: "display:none", role: "group", title: "变更详情显示位置" });
+  editsLayoutSeg = h("div", { class: "svc-seg svc-layoutseg", style: "display:none", role: "group", title: "变更详情显示位置" });
   for (const m of [{ id: "side", label: "详情在右" }, { id: "bottom", label: "详情在下" }] as const) {
     editsLayoutSeg.appendChild(h("button", {
       class: "svc-btn" + (editsLayout === m.id ? " svc-on" : ""), type: "button", "data-mode": m.id,
@@ -2225,13 +2290,13 @@ function buildChrome() {
     }, m.label));
   }
   header.appendChild(editsLayoutSeg);
-  header.appendChild(h("div", { style: "flex:1" }));
+  header.appendChild(h("div", { class: "svc-hspace", style: "flex:1" }));
   headerDirEl = h("span", { class: "svc-header-dir", title: dir ?? "" });
   headerDirEl.appendChild(h("span", { class: "svc-header-dir-label" }, "工作区"));
   headerDirEl.appendChild(h("span", { class: "svc-header-dir-val" }, dir ?? "（无工程目录）"));
   header.appendChild(headerDirEl);
-  header.appendChild(h("button", { class: "svc-btn", type: "button", title: "设置（字体/缩放/默认偏好）", style: "display:inline-flex;align-items:center;gap:5px;padding:4px 10px", onClick: toggleSettings }, gearIcon(), "设置"));
-  refreshBtnEl = h("button", { class: "svc-btn", type: "button", title: "刷新当前视图", style: "display:inline-flex;align-items:center;gap:5px;padding:4px 10px", onClick: () => refreshActiveView() }, refreshIcon(), (refreshLabelEl = h("span", null, "刷新")));
+  header.appendChild(h("button", { class: "svc-btn svc-actbtn", type: "button", title: "设置（字体/缩放/默认偏好）", style: "display:inline-flex;align-items:center;gap:5px;padding:4px 10px", onClick: toggleSettings }, gearIcon(), h("span", null, "设置")));
+  refreshBtnEl = h("button", { class: "svc-btn svc-actbtn", type: "button", title: "刷新当前视图", style: "display:inline-flex;align-items:center;gap:5px;padding:4px 10px", onClick: () => refreshActiveView() }, refreshIcon(), (refreshLabelEl = h("span", null, "刷新")));
   header.appendChild(refreshBtnEl);
   root.appendChild(header);
 
@@ -2300,6 +2365,30 @@ function showView(view: "edits" | "wc" | "file" | "settings") {
 }
 
 // ---------- 字体/缩放设置：默认跟随宿主主题，可在设置页覆盖（/pref 持久化） ----------
+// 已安装字体 → datalist 组合框：挂在手输框上，输入即过滤（Chromium 原生子串匹配），
+// 点选建议填入或继续手输自定义字体栈；服务端枚举注册表，面板生命周期内缓存。
+// datalist 节点与请求缓存放模块级：设置页每次重建若重建 datalist 会泄漏同 id 节点且缓存失效
+let installedFontsPromise: Promise<string[]> | null = null;
+function ensureInstalledFonts(): Promise<string[]> {
+  if (!installedFontsPromise) installedFontsPromise = svc<{ fonts?: string[] }>("/fonts", {}).then((r) => (Array.isArray(r.fonts) ? r.fonts : [])).catch(() => []);
+  return installedFontsPromise;
+}
+const fontDatalists = new Map<string, HTMLDataListElement>();
+function attachFontDatalist(input: HTMLInputElement, id: string): void {
+  input.setAttribute("list", id);
+  input.setAttribute("autocomplete", "off");
+  input.setAttribute("spellcheck", "false");
+  let dl = fontDatalists.get(id);
+  if (!dl) {
+    dl = h("datalist", { id }) as HTMLDataListElement;
+    document.body.appendChild(dl);
+    fontDatalists.set(id, dl);
+    const list = dl;
+    void ensureInstalledFonts().then((fonts) => {
+      for (const f of fonts) list.appendChild(h("option", { value: f }));
+    });
+  }
+}
 let themeSans = "";
 let themeMono = "";
 let uiFontOverride = "";
@@ -2325,10 +2414,21 @@ function applyFonts() {
   const sansBase = uiFontOverride || themeSans || "-apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui";
   // Chamber 的等宽栈对非 mac 机器缺少西文回退（JetBrains Mono 未装即漏到泛型），跟随模式补 Cascadia/Consolas
   const monoBase = codeFontOverride || (themeMono ? themeMono.replace(/,\s*monospace\s*$/i, ', "Cascadia Mono", Consolas, monospace') : "Consolas, Menlo");
-  el.style.fontFamily = normalizeFontStack(sansBase, "sans-serif");
-  el.style.setProperty("--svc-mono", normalizeFontStack(monoBase, "monospace"));
+  const sans = normalizeFontStack(sansBase, "sans-serif");
+  el.style.fontFamily = sans;
+  // 宿主基础样式表直接给 body 设 font-family（继承链到不了正文），界面字体必须也落在 body 上才生效
+  document.body.style.fontFamily = sans;
+  const mono = normalizeFontStack(monoBase, "monospace");
+  el.style.setProperty("--svc-mono", mono);
+  dbg("apply-fonts", { ui: uiFontOverride, code: codeFontOverride, mono: mono.slice(0, 120) });
 }
-function applyZoom() { document.body.style.zoom = String(uiZoom / 100); }
+function applyZoom() { document.body.style.zoom = String(uiZoom / 100); syncResponsiveClass(); }
+// 窄栏判定：body.clientWidth 是 zoom 折算后的有效排版宽度（缩放 150% 时 930px 面板 ≈620px），
+// 媒体查询量的是 iframe 像素宽、与 zoom 无关——两者脱节导致中间宽度按钮被压成一字一行，故断点走 JS 类
+function syncResponsiveClass() {
+  const w = document.body.clientWidth;
+  document.body.classList.toggle("svc-narrow", w > 0 && w < 640);
+}
 function applyCjkFontFallback(ctx: AnyRecord) {
   try {
     const t = (ctx.theme as AnyRecord | null)?.tokens as AnyRecord | null;

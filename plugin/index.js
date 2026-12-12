@@ -92,6 +92,16 @@ function extractDeletedPaths(command) {
   return out;
 }
 
+// opencode 会话模型是 PascalCase 的 parentID（camelCase 的 parentId 不存在）；
+// 嵌套 build 会话 parentID 为空，父链在 metadata.openchamber.parentID 里（实测：agent 委托的
+// build 会话 parent_id 列为 NULL——三级链 主会话→thinker→build 的 build 记录靠该兜底归并）。
+// 空串不短路：上游对嵌套会话可能返回 parentID: ""，须落到 metadata 兜底
+function pickParent(s) {
+  for (const v of [s?.parentID, s?.parentId, s?.metadata?.openchamber?.parentID]) {
+    if (typeof v === "string" && v) return v;
+  }
+  return null;
+}
 function record(entry) {
   try {
     mkdirSync(STORE, { recursive: true });
@@ -121,7 +131,7 @@ export default {
           let pid = null, st = null, ag = null;
           try {
             const s = await ctx.session.get({ sessionID: event.sessionID });
-            pid = s?.parentID ?? s?.parentId ?? null;
+            pid = pickParent(s);
             if (typeof s?.title === "string" && s.title) st = s.title;
             if (typeof s?.agent === "string" && s.agent) ag = s.agent;
           } catch {}
@@ -159,8 +169,7 @@ export default {
         let agent = null; // 子代理类型（general/coder/fixer…），主会话为 null/默认值
         try {
           const s = await ctx.session.get({ sessionID: event.sessionID });
-          // opencode 会话模型是 PascalCase 的 parentID（camelCase 的 parentId 不存在）
-          parentId = s?.parentID ?? s?.parentId ?? null;
+          parentId = pickParent(s);
           if (typeof s?.title === "string" && s.title) sessionTitle = s.title;
           if (typeof s?.agent === "string" && s.agent) agent = s.agent;
         } catch {}

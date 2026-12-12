@@ -53,11 +53,14 @@
       .svc-btn:hover:not(:disabled) { background: var(--svc-bg-2); border-color: color-mix(in srgb, currentColor 26%, transparent); }
       .svc-btn:disabled { opacity: .4; cursor: default; }
       .svc-btn.svc-on { background: var(--svc-bg-3); border-color: var(--svc-accent); }
-      .svc-header { flex: none; display: flex; align-items: center; gap: 10px; padding: 0 2px 8px; }
-      .svc-header-tabs { display: flex; min-width: 0; }
+      .svc-header { flex: none; display: flex; align-items: center; gap: 10px; padding: 0 2px 8px; flex-wrap: wrap; border-bottom: 1px solid var(--svc-line-soft); }
+      .svc-header-tabs { display: flex; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+      .svc-header-tabs::-webkit-scrollbar { display: none; }
+      /* 页签与分段钮永不被 flex 压缩成竖排字：放不下就整块换行/横向滚动 */
+      .svc-header-tabs * { white-space: nowrap; flex: none; }
       .svc-header-info { flex: none; display: inline-flex; align-items: center; color: var(--svc-mut); opacity: .65; cursor: help; }
       .svc-header-info:hover { opacity: 1; color: var(--svc-accent); }
-      .svc-header-dir { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--svc-mut); background: var(--svc-bg-2); border: 1px solid var(--svc-line-soft); border-radius: 999px; padding: 3px 10px; max-width: 46%; display: inline-flex; align-items: center; gap: 7px; }
+      .svc-header-dir { flex: 0 1 auto; min-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--svc-mut); background: var(--svc-bg-2); border: 1px solid var(--svc-line-soft); border-radius: 999px; padding: 3px 10px; max-width: 46%; display: inline-flex; align-items: center; gap: 7px; }
       .svc-header-dir-label { flex: none; font-size: 10.5px; font-weight: 650; letter-spacing: .5px; color: var(--svc-tert); }
       .svc-header-dir-val { font-family: var(--svc-mono); overflow: hidden; text-overflow: ellipsis; }
       .svc-openbtn { padding: 2px 7px; line-height: 1; display: inline-flex; align-items: center; flex: none; }
@@ -104,10 +107,10 @@
       .svc-md-table { border-collapse: collapse; font-size: 12px; }
       .svc-md-th, .svc-md-td { border: 1px solid var(--svc-line); padding: 4px 10px; text-align: left; vertical-align: top; }
       .svc-md-th { background: var(--svc-bg-2); font-weight: 600; white-space: nowrap; }
-      .svc-seg { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--svc-line); border-radius: 8px; background: var(--svc-bg-2); }
-      .svc-seg .svc-btn { border: none; background: transparent; padding: 3px 10px; color: var(--svc-mut); border-radius: 6px; }
-      .svc-seg .svc-btn:hover:not(:disabled) { background: transparent; color: inherit; }
-      .svc-seg .svc-btn.svc-on { background: transparent; color: inherit; font-weight: 600; box-shadow: inset 0 0 0 1px var(--svc-accent); }
+      .svc-seg { display: inline-flex; flex: 0 1 auto; flex-wrap: wrap; min-width: 0; max-width: 100%; gap: 1px; padding: 0; border: none; background: transparent; border-radius: 8px; }
+      .svc-seg .svc-btn { border: none; background: transparent; padding: 3px 8px; color: var(--svc-mut); border-radius: 999px; white-space: nowrap; flex: none; }
+      .svc-seg .svc-btn:hover:not(:disabled) { color: inherit; background: var(--svc-bg-2); }
+      .svc-seg .svc-btn.svc-on { background: color-mix(in srgb, var(--svc-accent) 15%, transparent); color: var(--svc-accent); font-weight: 600; }
 
       /* body: left card | splitter | right card */
       .svc-body { flex: 1; min-height: 0; display: flex; }
@@ -116,21 +119,25 @@
       .svc-body.svc-body-vert { flex-direction: column; }
       .svc-body.svc-body-vert .svc-left { width: auto; min-width: 0; flex: none; }
       .svc-body.svc-body-vert .svc-right { min-height: 0; }
+      /* 详情在下：列表↔详情之间一条全宽发丝线（分隔条本体即线） */
+      .svc-body.svc-body-vert .svc-splitter-h { height: 10px; margin: 0; }
+      .svc-body.svc-body-vert .svc-splitter-h::after { left: 0; top: 4px; width: 100%; height: 1px; bottom: auto; background: var(--svc-line); }
+      .svc-body.svc-body-vert .svc-splitter-h:hover::after { background: var(--svc-accent); }
       /* 横向分隔条（上下分栏用）：竖直拖动；14px 热区 + 常显握把线，双击复位 */
       .svc-splitter-h { width: auto; height: 14px; margin: 2px 0; cursor: row-resize; }
       .svc-splitter-h::after { left: calc(50% - 20px); top: 6px; width: 40px; height: 2px; }
       .svc-splitter-h:hover, .svc-resizing-vert .svc-splitter-h { background: color-mix(in srgb, currentColor 7%, transparent); }
       .svc-splitter-h:hover::after, .svc-resizing-vert .svc-splitter-h::after { background: var(--svc-accent); }
       .svc-resizing-vert, .svc-resizing-vert * { cursor: row-resize !important; user-select: none !important; }
-      .svc-panel { border: 1px solid var(--svc-line); border-radius: var(--svc-r); overflow: hidden; display: flex; flex-direction: column; min-height: 0; box-sizing: border-box; }
-      .svc-panel-head { flex: none; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--svc-line); flex-wrap: wrap; }
+      .svc-panel { border: none; border-radius: 0; overflow: hidden; display: flex; flex-direction: column; min-height: 0; box-sizing: border-box; }
+      .svc-panel-head { flex: none; display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--svc-line-soft); flex-wrap: wrap; }
       .svc-panel-head.svc-col { flex-direction: column; align-items: stretch; gap: 4px; }
       .svc-panel-body { flex: 1; min-height: 0; overflow: auto; padding: 8px; }
       .svc-panel-body.svc-flush { padding: 0; }
       .svc-panel-body.svc-fit { display: flex; flex-direction: column; overflow: hidden; }
-      .svc-splitter { flex: none; width: 9px; margin: 0 1px; cursor: col-resize; border-radius: 5px; position: relative; }
-      .svc-splitter::after { content: ""; position: absolute; left: 4px; top: 46%; height: 34px; width: 1px; background: var(--svc-line); }
-      .svc-splitter:hover, .svc-resizing .svc-splitter { background: color-mix(in srgb, currentColor 7%, transparent); }
+      .svc-splitter { flex: none; width: 9px; margin: 0; cursor: col-resize; position: relative; }
+      .svc-splitter::after { content: ""; position: absolute; left: 4px; top: 0; bottom: 0; width: 1px; background: var(--svc-line); }
+      .svc-splitter:hover, .svc-resizing .svc-splitter { background: transparent; }
       .svc-splitter:hover::after, .svc-resizing .svc-splitter::after { background: var(--svc-accent); }
       .svc-resizing, .svc-resizing * { cursor: col-resize !important; user-select: none !important; }
       .svc-right { flex: 1; min-width: 0; }
@@ -146,14 +153,20 @@
       .svc-dayhead { display: flex; align-items: center; gap: 8px; margin: 8px 4px 2px; font-size: 10.5px; font-weight: 650; letter-spacing: .8px; color: var(--svc-tert); user-select: none; }
       .svc-dayhead:first-child { margin-top: 0; }
       .svc-dayhead::after { content: ""; flex: 1; height: 1px; background: var(--svc-line-soft); }
-      .svc-card { position: relative; box-sizing: border-box; width: 100%; text-align: left; font: inherit; border: 1px solid transparent; background: transparent; color: inherit; border-radius: 8px; padding: 7px 9px; cursor: pointer; display: flex; flex-direction: column; gap: 3px; transition: background .13s, border-color .13s; }
+      .svc-dayhead-tgl { cursor: pointer; border-radius: 4px; }
+      .svc-dayhead-tgl:hover { color: inherit; }
+      .svc-chev { display: inline-block; flex: none; width: 10px; font-size: 9px; text-align: center; color: var(--svc-tert); transition: transform .12s; }
+      .svc-chev-off { transform: rotate(-90deg); }
+      .svc-dayhead-cnt { font-weight: 500; letter-spacing: 0; font-variant-numeric: tabular-nums; color: var(--svc-tert); }
+      .svc-card { position: relative; box-sizing: border-box; width: 100%; text-align: left; font: inherit; border: none; background: transparent; color: inherit; border-radius: 8px; padding: 4px 9px; cursor: pointer; display: flex; flex-direction: column; transition: background .13s; }
       .svc-card:hover { background: var(--svc-bg-2); }
-      .svc-card.svc-on, .svc-card.svc-on:hover { background: var(--svc-bg-2); border-color: var(--svc-accent); }
-      .svc-card.svc-on::before, .svc-frow.svc-on::before { content: ""; position: absolute; left: -1px; top: 22%; bottom: 22%; width: 3px; border-radius: 3px; background: var(--svc-accent); }
+      /* 选中态向 Chamber 原生树靠拢：整行浅主题色底，无边框无侧条 */
+      .svc-card.svc-on, .svc-card.svc-on:hover { background: color-mix(in srgb, var(--svc-accent) 10%, transparent); }
       .svc-card-meta { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--svc-mut); min-width: 0; }
-      .svc-card-path { font-size: 12.5px; color: inherit; font-weight: 500; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--svc-mono); }
-      .svc-dir { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--svc-tert); font-size: 11px; font-family: var(--svc-mono); }
-      .svc-when { margin-left: auto; font-size: 11px; color: var(--svc-mut); white-space: nowrap; }
+      .svc-card-path { font-size: 12.5px; color: inherit; font-weight: 500; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--svc-mono); }
+      .svc-childtag { flex: none; max-width: 130px; overflow: hidden; text-overflow: ellipsis; font-size: 10px; line-height: 1; padding: 2.5px 7px; border-radius: 999px; background: color-mix(in srgb, var(--svc-info) 15%, transparent); color: var(--svc-info); white-space: nowrap; font-weight: 600; }
+      .svc-dir { margin-left: auto; flex: none; max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--svc-tert); font-size: 11px; font-family: var(--svc-mono); }
+      .svc-when { margin-left: auto; flex: none; font-size: 11px; color: var(--svc-mut); white-space: nowrap; }
       .svc-act { flex: none; display: inline-block; min-width: 18px; text-align: center; font-weight: 700; font-size: 11px; border-radius: 4px; padding: 0 3px; line-height: 18px; }
       .svc-act-M { color: var(--svc-warn); background: var(--svc-warn-bg); }
       .svc-act-A { color: var(--svc-add); background: var(--svc-add-bg); }
@@ -165,14 +178,14 @@
       .svc-stat-add { color: var(--svc-add); } .svc-stat-del { color: var(--svc-del); }
       .svc-note { font-size: 12px; color: var(--svc-mut); padding: 6px 4px; }
       .svc-error { font-size: 12px; color: var(--svc-del); background: color-mix(in srgb, var(--svc-del) 8%, transparent); border-left: 3px solid var(--svc-del); border-radius: 6px; padding: 8px 11px; white-space: pre-wrap; word-break: break-all; }
-      .svc-banner { font-size: 12px; padding: 8px 11px; border-radius: 8px; background: var(--svc-bg-2); border: 1px solid var(--svc-line); line-height: 1.5; }
+      .svc-banner { font-size: 12px; padding: 8px 11px; border-radius: 8px; background: var(--svc-bg-2); border: none; line-height: 1.5; }
       .svc-banner b { display: block; margin-bottom: 2px; }
       .svc-empty { height: 100%; min-height: 160px; display: flex; align-items: center; justify-content: center; color: var(--svc-mut); font-size: 12.5px; text-align: center; padding: 20px; box-sizing: border-box; }
 
       /* detail */
       .svc-head-path { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--svc-mono); }
       .svc-head-sub { font-size: 11.5px; color: var(--svc-mut); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .svc-pos { font-size: 11.5px; color: var(--svc-mut); white-space: nowrap; }
+      .svc-pos { font-size: 11.5px; color: var(--svc-mut); white-space: nowrap; flex: none; }
       .svc-navbtn { padding: 2px 9px; line-height: 1; }
       /* detail: the detail element is the bounded scroll container, so both
          scrollbars sit at the visible bottom/right edge of the card */
@@ -181,28 +194,28 @@
       .svc-filechips { display: flex; flex-wrap: wrap; gap: 6px; }
       .svc-filechip { font: inherit; max-width: 100%; border: 1px solid var(--svc-line); background: transparent; color: var(--svc-mut); border-radius: 999px; padding: 2px 8px; font-size: 11.5px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--svc-mono); }
       .svc-filechip:hover, .svc-filechip.svc-on { color: inherit; border-color: var(--svc-accent); }
-      .svc-filesplit { flex: 1; min-height: 0; display: flex; gap: 12px; }
-      .svc-filelist { width: 300px; flex: none; display: flex; flex-direction: column; border: 1px solid var(--svc-line); border-radius: 8px; overflow: hidden; }
+      .svc-filesplit { flex: 1; min-height: 0; display: flex; gap: 0; }
+      .svc-filelist { width: 300px; flex: none; display: flex; flex-direction: column; border: none; border-right: 1px solid var(--svc-line-soft); border-radius: 0; overflow: hidden; }
       .svc-filelist-rows { flex: 1; overflow: auto; padding: 4px; }
       .svc-frow { position: relative; display: flex; align-items: center; gap: 6px; width: 100%; box-sizing: border-box; padding: 6px 9px; border: none; border-radius: 6px; background: transparent; color: inherit; font: inherit; font-size: 12px; cursor: pointer; text-align: left; }
       .svc-frow:hover { background: var(--svc-bg-2); }
-      .svc-frow.svc-on, .svc-frow.svc-on:hover { background: var(--svc-bg-2); }
+      .svc-frow.svc-on, .svc-frow.svc-on:hover { background: color-mix(in srgb, var(--svc-accent) 10%, transparent); }
       .svc-frow-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; font-family: var(--svc-mono); }
-      .svc-fileview { flex: 1; min-width: 0; display: flex; flex-direction: column; border: 1px solid var(--svc-line); border-radius: 8px; overflow: hidden; }
+      .svc-fileview { flex: 1; min-width: 0; display: flex; flex-direction: column; border: none; border-radius: 0; overflow: hidden; }
       .svc-fileview-body { flex: 1; overflow: auto; min-height: 0; }
       /* stacked (few files) mode: the detail scrolls vertically; each diff block
          carries its own horizontal scrollbar right under the diff */
       .svc-detail:not(.svc-fit) .svc-fileview-body { overflow-x: auto; overflow-y: hidden; flex: none; max-height: none; }
 
       /* diff */
-      .svc-file { border: 1px solid var(--svc-line); border-radius: 8px; overflow: hidden; }
+      .svc-file { border: none; border-radius: 0; overflow: visible; flex: none; }
+      .svc-detail > .svc-file + .svc-file, .svc-round + .svc-round { border-top: 1px solid var(--svc-line-soft); }
       /* 全文模式卡片壳：flex 子项禁压缩（overflow:hidden 子项自动最小高度=0，会被压扁裁内容）；
          overflow 放开为 visible，让内部 sticky 文件头恢复固定（否则头跟着内容滚出视野） */
       .svc-full-sec { flex: none; overflow: visible; }
       /* 按文件回放的轮次块：轮次头与其 diff 内容拼为一体 */
-      .svc-round > .svc-file { border-top: none; border-radius: 0 0 8px 8px; }
-      .svc-round > .svc-file-head { border-radius: 8px 8px 0 0; }
-      .svc-file-head { position: sticky; top: -1px; z-index: 2; display: flex; align-items: center; gap: 10px; padding: 7px 12px; background: var(--svc-bg-2); border-bottom: 1px solid var(--svc-line); }
+      .svc-round > .svc-file-head { border-radius: 8px 8px 0 0; border-bottom: 1px solid var(--svc-line-soft); }
+      .svc-file-head { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 10px; padding: 7px 12px; background: var(--svc-bg-2); border-bottom: 1px solid var(--svc-line-soft); }
       .svc-file-head .svc-path { flex: 1; min-width: 0; font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--svc-mono); }
       .svc-file-note { padding: 10px 12px; font-size: 11.5px; color: var(--svc-mut); }
       .svc-ctx { padding: 3px 14px; font-size: 11.5px; color: var(--svc-mut); background: var(--svc-bg-2); border-top: 1px solid var(--svc-line-soft); border-bottom: 1px solid var(--svc-line-soft); user-select: none; }
@@ -247,7 +260,37 @@
       .svc-u-code { padding-left: 12px; }
       .tok-kw { color: var(--oc-syntax-keyword, color-mix(in srgb, var(--svc-info) 75%, var(--svc-accent))); font-weight: 500; }
       .tok-str { color: var(--oc-syntax-string, var(--svc-warn)); } .tok-num { color: var(--oc-syntax-number, var(--svc-info)); } .tok-cmt { color: var(--oc-syntax-comment, var(--svc-tert)); font-style: italic; }
+      .svc-btn.svc-actbtn { border-color: transparent; }
+      .svc-btn.svc-actbtn:hover:not(:disabled) { border-color: var(--svc-line); background: var(--svc-bg-2); }
       .svc-btn:focus-visible, .svc-card:focus-visible, .svc-chip:focus-visible, .svc-frow:focus-visible, .svc-filechip:focus-visible { outline: 2px solid var(--svc-accent); outline-offset: 1px; }
+      /* ===== 空态结构化：图标 + 标题 + 说明的居中块（替代孤行文字） ===== */
+      .svc-empty-box { max-width: 320px; display: flex; flex-direction: column; align-items: center; gap: 9px; }
+      .svc-empty-box svg { opacity: .45; }
+      .svc-empty-title { font-weight: 600; font-size: 12.5px; word-break: break-all; line-height: 1.5; max-width: 100%; }
+      .svc-empty-note { font-size: 11.5px; color: var(--svc-mut); line-height: 1.65; }
+      /* ===== 窄栏响应式（body.svc-narrow 由 JS 依缩放校正后的有效宽度驱动，勿用媒体查询——zoom 下媒体查询与实际排版宽度脱节） ===== */
+      body.svc-narrow .svc-header { gap: 5px; padding-bottom: 6px; }
+      body.svc-narrow .svc-header-info { order: -1; }
+      body.svc-narrow .svc-layoutseg { display: none !important; }
+      body.svc-narrow .svc-hspace { display: none; }
+      body.svc-narrow .svc-header-tabs { flex: 1 1 0%; }
+      body.svc-narrow .svc-header-dir { order: 9; flex: 1 1 100%; max-width: none; min-width: 0; }
+      body.svc-narrow .svc-header .svc-actbtn span { display: none; }
+      body.svc-narrow .svc-header .svc-actbtn { padding: 4px 7px !important; }
+      body.svc-narrow .svc-seg .svc-btn { padding: 2px 6px; font-size: 11px; }
+      body.svc-narrow .svc-seg { padding: 1.5px; gap: 1px; }
+      /* 分栏转上下 50/50（!important 压过 applyWidths 的内联持久化宽度，恢复宽面板即自动还原） */
+      body.svc-narrow .svc-body { flex-direction: column; }
+      body.svc-narrow .svc-body > .svc-splitter { display: none !important; }
+      body.svc-narrow .svc-body > .svc-left { flex: 1 1 50% !important; width: auto !important; height: auto !important; min-width: 0; min-height: 0; border-bottom: 1px solid var(--svc-line); }
+      body.svc-narrow .svc-body > .svc-right { flex: 1 1 50%; min-width: 0; min-height: 0; }
+      /* 窄栏下多文件主从转上下排布：文件清单置顶限高，diff 区不再被 300px 清单挤毁 */
+      body.svc-narrow .svc-filesplit { flex-direction: column; }
+      body.svc-narrow .svc-filelist { width: auto; flex: none; max-height: 40%; border-right: none; border-bottom: 1px solid var(--svc-line-soft); }
+      body.svc-narrow .svc-card { padding: 4px 7px; }
+      body.svc-narrow .svc-panel-head { gap: 5px; padding: 6px 8px; }
+      body.svc-narrow .svc-panel-body { padding: 6px; }
+      body.svc-narrow .svc-empty { min-height: 110px; }
     </style>
   </head>
   <body>

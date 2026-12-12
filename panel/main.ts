@@ -69,7 +69,6 @@ type File = { path: string; kind: "text" | "binary" | "props" | "raw"; hunks: Hu
 
 const host = connectHost();
 const root = document.querySelector<HTMLElement>("#root")!;
-const FILE_LIST_MIN = 3;
 
 // ---------- tiny DOM builder ----------
 function h(tag: string, attrs?: AnyRecord | null, ...children: Array<Node | string | null | undefined>): HTMLElement {
@@ -160,10 +159,6 @@ function smartWhenSec(ts: number): string {
 function fullTime(ts: number): string {
   const d = new Date(ts);
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
-}
-function basename(p: string): string {
-  const parts = p.replace(/[\\/]+$/, "").split(/[\\/]/);
-  return parts[parts.length - 1] || p;
 }
 // "…/a/b/file.ts" → { name: "file.ts", parent: "…/a/b" } (parent keeps at most two segments)
 function splitPath(p: string): { name: string; parent: string } {
@@ -526,10 +521,80 @@ function renderFileDiff(container: HTMLElement, file: File, opts: { split: boole
   container.appendChild(section);
 }
 
+// 可搜索下拉选择器（显示值不可编辑）：点击弹出过滤面板，输入关键字过滤，点选回调 onPick
+// items: { label 显示行, stats 右侧统计(可省), value 选中值, title 悬停全文(可省) }；cur 当前显示项（同结构）
+// 全局单例：同一时刻只开一个弹层，右栏重绘或打开新弹层前先关旧弹层（清外点监听器）
+function makeSearchSelect(cur: { label: string; stats?: string; title?: string; value: number }, items: Array<{ label: string; stats?: string; value: number; title?: string }>, onPick: (value: number) => void): HTMLElement {
+  const wrap = h("div", { class: "svc-roundsel" });
+  const pop = h("div", { class: "svc-popsel", style: "display:none" });
+  const filter = h("input", { class: "svc-popsel-filter", placeholder: "输入关键字过滤…" });
+  const listEl = h("div", { class: "svc-popsel-list" });
+  pop.appendChild(filter); pop.appendChild(listEl);
+  const close = () => {
+    pop.style.display = "none";
+    document.removeEventListener("click", onDoc, true);
+    if (closeOpenSelect === close) closeOpenSelect = null;
+  };
+  const onDoc = (ev: MouseEvent) => { if (!wrap.contains(ev.target as Node)) close(); };
+  const renderList = () => {
+    clear(listEl);
+    const q = (filter as HTMLInputElement).value.trim().toLowerCase();
+    let hit = 0;
+    items.forEach((L) => {
+      // 关键字同时匹配显示行与悬停全文（如同名不同目录的文件可按目录搜）
+      if (q && !L.label.toLowerCase().includes(q) && !((L.title ?? "")).toLowerCase().includes(q)) return;
+      hit++;
+      listEl.appendChild(h("button", { class: "svc-popsel-item" + (L.value === cur.value ? " svc-cur" : ""), type: "button", title: L.title ?? L.label, onClick: () => { close(); if (L.value !== cur.value) onPick(L.value); } },
+        h("span", { class: "svc-label" }, L.label),
+        L.stats ? h("span", { class: "svc-popsel-stats" }, L.stats) : null));
+    });
+    if (hit === 0) listEl.appendChild(h("div", { class: "svc-popsel-empty" }, "没有匹配的项"));
+  };
+  wrap.appendChild(h("button", { class: "svc-roundsel-btn", type: "button", title: cur.title ?? cur.label, onClick: () => {
+    if (pop.style.display !== "none") { close(); return; }
+    closeOpenSelect?.();
+    pop.style.display = "";
+    (filter as HTMLInputElement).value = "";
+    renderList();
+    document.addEventListener("click", onDoc, true);
+    closeOpenSelect = close;
+    (filter as HTMLInputElement).focus();
+  } },
+    h("span", { class: "svc-label" }, cur.label),
+    cur.stats ? h("span", { class: "svc-popsel-stats" }, cur.stats) : null,
+    h("span", { class: "svc-chev" }, "▾")));
+  wrap.appendChild(pop);
+  filter.addEventListener("input", renderList);
+  wrap.addEventListener("keydown", (ev: KeyboardEvent) => { if (ev.key === "Escape") { ev.stopPropagation(); close(); } });
+  return wrap;
+}
+
 // ---------- detail pane (shared by both views) ----------
+// 变更块导航状态所属的"文件|全文"键（paintDetail 据此判断是否重置导航）
+let fullNavKey = "";
+// 当前打开的下拉弹层的关闭函数：右栏重绘/新弹层打开前先关，避免外点监听器与脱离 DOM 的弹层残留
+let closeOpenSelect: (() => void) | null = null;
+// 文件选择项：同文件多条按时间正序编号（最老=第 1 次，最新=第 N 次），与轮次编号方向一致
+function fileSelectItems(files: File[]): Array<{ label: string; stats?: string; value: number; title?: string }> {
+  const seqByPos = new Map<number, number>();
+  const pathTotal = new Map<string, number>();
+  for (let i = files.length - 1; i >= 0; i--) {
+    const p = files[i].path;
+    const n = (pathTotal.get(p) ?? 0) + 1;
+    pathTotal.set(p, n);
+    seqByPos.set(i, n);
+  }
+  return files.map((f, i) => {
+    const st = countChanges(f);
+    const bsp = splitPath(f.path);
+    const dup = (pathTotal.get(f.path) ?? 1) > 1;
+    return { value: i, label: dup ? `${bsp.name} · 第 ${seqByPos.get(i) ?? 1} 次` : bsp.name, stats: (st.added || st.deleted) ? `+${st.added} −${st.deleted}` : "", title: f.path };
+  });
+}
 type DetailModel = {
   title: string;          // selection heading (file path or entry title)
-  sub: string;            // e.g. "edit · 17:25:30" / "工作副本 vs BASE"
+  when?: string;         // 行1 标题后的时间（三种分组模式统一：标题 · 时间）
+  tip?: string;          // 行1 标题的悬停补充（如回合的类型摘要与起止时间）
   files: File[];
   activeFile: number;
   split: boolean;
@@ -547,14 +612,16 @@ function seg(container: HTMLElement, items: Array<{ label: string; on: boolean; 
 
 function paintDetail(host: HTMLElement, model: DetailModel, repaint: () => void, onNav?: (idx: number) => void) {
   detailNav = null;
-  fullNav.els = []; fullNav.scroller = null; fullNav.idx = -1; fullNav.autoJumped = false;
-  const many = model.files.length > FILE_LIST_MIN;
-  // head bar (title + stats + view controls), body (diff content)
+  // 变更块导航状态只在"文件或全文模式变化"时重置——同一文件上切换换行/预览等重绘保留当前位置，不跳回首处变更
+  const firstIdx = model.files.length ? Math.max(0, Math.min(model.activeFile, model.files.length - 1)) : 0;
+  const navKey = model.files.length ? `${model.files[firstIdx].path}|${prefs.full ? 1 : 0}` : "";
+  if (fullNavKey !== navKey) { fullNavKey = navKey; fullNav.els = []; fullNav.scroller = null; fullNav.idx = -1; fullNav.autoJumped = false; }
+  // 右栏统一结构（原型方案 A，三种分组模式同构）：
+  //   行1 上下文（标题+统计）/ 行2 工具栏（子项选择器+视图控件+变更块跳转+打开）/ 行3 细路径 / 内容区（唯一滚动）
   const { head, body } = rightPanel(host);
-  if (many) body.classList.add("svc-fit");
+  body.classList.add("svc-fit");
   const line1 = h("div", { class: "svc-row", style: "min-width:0" });
-  const line2 = h("div", { class: "svc-head-sub", title: model.sub }, model.sub);
-  head.appendChild(line1); head.appendChild(line2);
+  head.appendChild(line1);
 
   if (model.files.length === 0) {
     body.appendChild(h("div", { class: "svc-empty" },
@@ -569,93 +636,55 @@ function paintDetail(host: HTMLElement, model: DetailModel, repaint: () => void,
   const idx = Math.max(0, Math.min(model.activeFile, total - 1));
   const multi = total > 1;
 
-  if (multi && total > FILE_LIST_MIN) {
-    line1.appendChild(h("button", { class: "svc-btn svc-navbtn", type: "button", title: "上一个文件 (↑)", disabled: idx <= 0, onClick: () => onNav?.(idx - 1) }, "↑"));
-    line1.appendChild(h("button", { class: "svc-btn svc-navbtn", type: "button", title: "下一个文件 (↓)", disabled: idx >= total - 1, onClick: () => onNav?.(idx + 1) }, "↓"));
-    line1.appendChild(h("span", { class: "svc-pos" }, `${idx + 1} / ${total}`));
+  line1.appendChild(h("span", { class: "svc-head-path", title: model.tip ?? model.title }, model.title + (model.when ? ` · ${model.when}` : "")));
+  if (stats.added || stats.deleted) line1.appendChild(h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + stats.added), h("span", { class: "svc-stat-del" }, "−" + stats.deleted)));
+  // 工具栏：子项选择器（多文件时）+ 视图控件（全局入口）+ 变更块跳转 + 打开
+  const bar = h("div", { class: "svc-toolbar" });
+  if (multi) {
+    const items = fileSelectItems(model.files);
+    bar.appendChild(makeSearchSelect(items[idx], items, (i) => onNav?.(i)));
   }
-  // 单文件时路径与统计由下方文件卡承载，头部只留视图控件（重复展示=多一层边线噪音）
-  if (total > 1) {
-    line1.appendChild(h("span", { class: "svc-head-path", title: model.title }, multi && total <= FILE_LIST_MIN ? `${model.title}  ·  ${total} 个文件` : model.title));
-    if (stats.added || stats.deleted) line1.appendChild(h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + stats.added), h("span", { class: "svc-stat-del" }, "−" + stats.deleted)));
-  }
-  seg(line1, [
+  seg(bar, [
     { label: "并排", on: model.split && !prefs.full, onClick: () => { prefs.split = true; prefs.full = false; repaint(); } },
     { label: "统一", on: !model.split && !prefs.full, onClick: () => { prefs.split = false; prefs.full = false; repaint(); } },
     ...(model.absPathOf ? [{ label: "全文", on: prefs.full, onClick: () => { prefs.full = !prefs.full; repaint(); } }] : []),
   ]);
-  line1.appendChild(h("button", { class: "svc-btn" + (model.wrap ? " svc-on" : ""), type: "button", "aria-pressed": model.wrap ? "true" : "false", onClick: () => { prefs.wrap = !prefs.wrap; repaint(); } }, "换行"));
+  bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (model.wrap ? " svc-on" : ""), type: "button", "aria-pressed": model.wrap ? "true" : "false", onClick: () => { prefs.wrap = !prefs.wrap; repaint(); } }, "换行"));
   if (model.files.some((f) => /\.(md|markdown)$/i.test(f.path))) {
-    line1.appendChild(h("button", { class: "svc-btn" + (prefs.mdPreview ? " svc-on" : ""), type: "button", title: "Markdown 变更以渲染预览显示（每处变更展示变更后内容）", "aria-pressed": prefs.mdPreview ? "true" : "false", onClick: () => { prefs.mdPreview = !prefs.mdPreview; repaint(); } }, "预览"));
+    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.mdPreview ? " svc-on" : ""), type: "button", title: "Markdown 变更以渲染预览显示（每处变更展示变更后内容）", "aria-pressed": prefs.mdPreview ? "true" : "false", onClick: () => { prefs.mdPreview = !prefs.mdPreview; repaint(); } }, "预览"));
   }
+  const navSlot = h("span", { class: "svc-navslot" });
+  bar.appendChild(navSlot);
+  const cur = model.files[idx];
+  if (model.absPathOf) for (const b of openButtonsFor(model.absPathOf(cur))) bar.appendChild(b);
+  head.appendChild(bar);
+  // 行3：当前文件全路径（三种模式统一；随选择器切换）
+  head.appendChild(h("div", { class: "svc-head-sub", title: cur.path }, cur.path));
 
-  const detail = h("div", { class: "svc-detail" + (many ? " svc-fit" : "") });
-  body.appendChild(detail);
-  // 全文模式：diff 片段只当变更定位，内容以磁盘全文展开（需能解析出本地绝对路径）
-  const renderOne = (f: File, bare: boolean) => {
-    if (prefs.full && model.absPathOf) {
-      const abs = model.absPathOf(f);
-      if (abs) { renderFullFileInto(detail, f, abs, { wrap: model.wrap, repaint, bare, split: model.split }); return; }
-    }
-    renderFileDiff(detail, f, { split: model.split, wrap: model.wrap, bare, openPath: model.absPathOf, mdPreview: prefs.mdPreview });
-  };
+  // 内容区：唯一滚动容器（body 是 svc-fit 纵向 flex，直接承载内容，不再套不可滚的外壳——
+  // 否则按 ".svc-detail" 查找滚动位置会命中外壳恒为 0；renderFullFileInto 会清空宿主，独立容器不波及头部）
+  const content = h("div", { class: "svc-detail", style: "flex:1;min-height:0" });
+  body.appendChild(content);
 
-  if (total <= FILE_LIST_MIN) {
-    // few files: chips + all diffs stacked
-    if (multi) {
-      const chips = h("div", { class: "svc-filechips" });
-      for (let i = 0; i < total; i++) chips.appendChild(h("button", { class: "svc-filechip", type: "button", title: model.files[i].path, onClick: () => { model.files[i].path && document.querySelectorAll(".svc-file .svc-path").forEach((n) => { if ((n as HTMLElement).title === model.files[i].path) n.scrollIntoView({ block: "start" }); }); } }, basename(model.files[i].path)));
-      detail.appendChild(chips);
-    }
-    for (const f of model.files) renderOne(f, false);
+  // 只渲染当前选中文件；全文模式需能解析出本地绝对路径（diff 片段只当变更定位，内容以磁盘全文展开）
+  if (prefs.full && model.absPathOf) {
+    const abs = model.absPathOf(cur);
+    if (abs) renderFullFileInto(content, cur, abs, { wrap: model.wrap, repaint, bare: true, split: model.split });
+    else renderFileDiff(content, cur, { split: model.split, wrap: model.wrap, bare: true, mdPreview: prefs.mdPreview });
   } else {
-    // many files: file list + single-file view (zero-request switching)
-    const split = h("div", { class: "svc-filesplit" });
-    const list = h("div", { class: "svc-filelist" });
-    list.appendChild(searchBox(fileFilter, "筛选文件…", (v) => { fileFilter = v; paintRows(); }, false));
-    const rows = h("div", { class: "svc-filelist-rows" });
-    list.appendChild(rows);
-    const view = h("div", { class: "svc-fileview" });
-    const viewBar = h("div", { class: "svc-file-head" });
-    const viewBody = h("div", { class: "svc-fileview-body" + (model.wrap ? " svc-wrap" : "") });
-    view.appendChild(viewBar); view.appendChild(viewBody);
-    split.appendChild(list); split.appendChild(view);
-    detail.appendChild(split);
-    const paintRows = () => {
-      clear(rows);
-      const q = fileFilter.trim().toLowerCase();
-      model.files.forEach((f, i) => {
-        if (q && !f.path.toLowerCase().includes(q)) return;
-        const st = countChanges(f);
-        rows.appendChild(h("button", { class: "svc-frow" + (i === idx ? " svc-on" : ""), type: "button", title: f.path, onClick: () => onNav?.(i) },
-          h("span", { class: "svc-frow-path" }, f.path),
-          (st.added || st.deleted) ? h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + st.added), h("span", { class: "svc-stat-del" }, "−" + st.deleted)) : null));
-      });
-      const cur = model.files[idx]; const st = countChanges(cur);
-      clear(viewBar);
-      viewBar.appendChild(h("span", { class: "svc-path", title: cur.path }, cur.path));
-      if (st.added || st.deleted) viewBar.appendChild(h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + st.added), h("span", { class: "svc-stat-del" }, "−" + st.deleted)));
-      if (model.absPathOf) for (const b of openButtonsFor(model.absPathOf(cur))) viewBar.appendChild(b);
-      const keepV = viewBody.scrollTop; // 全文重绘保持滚动位置（换行/并排切换不再跳回顶部）
-      clear(viewBody);
-      if (prefs.full && model.absPathOf) {
-        const abs = model.absPathOf(cur);
-        if (abs) { renderFullFileInto(viewBody, cur, abs, { wrap: model.wrap, repaint, bare: true, split: model.split }); requestAnimationFrame(() => { viewBody.scrollTop = keepV; }); return; }
-      }
-      renderFileDiff(viewBody, cur, { split: model.split, wrap: model.wrap, bare: true, openPath: model.absPathOf, mdPreview: prefs.mdPreview });
-    };
-    paintRows();
+    renderFileDiff(content, cur, { split: model.split, wrap: model.wrap, bare: true, openPath: model.absPathOf, mdPreview: prefs.mdPreview });
   }
   if (multi && onNav) {
-    detailNav = (delta) => onNav(Math.max(0, Math.min(total - 1, idx + delta)));
+    detailNav = (delta) => { const next = Math.max(0, Math.min(total - 1, idx + delta)); if (next !== idx) onNav(next); };
   }
+  // 变更块跳转挂工具栏右段；恢复会话滚动位置时不再自动跳到首处变更
   if (pendingRightScroll != null) {
-    const d = detail;
     const t = pendingRightScroll;
     pendingRightScroll = null;
-    requestAnimationFrame(() => { d.scrollTop = t; });
+    fullNav.autoJumped = true;
+    requestAnimationFrame(() => { content.scrollTop = t; });
   }
-  mountFullNav(line1);
+  mountFullNav(navSlot);
 }
 
 document.addEventListener("keydown", (e) => {
@@ -905,6 +934,7 @@ function leftPanel(left: HTMLElement): { head: HTMLElement; body: HTMLElement } 
   return { head, body };
 }
 function rightPanel(right: HTMLElement): { head: HTMLElement; body: HTMLElement } {
+  closeOpenSelect?.(); // 右栏即将重建：先关掉挂在其内的下拉弹层（清外点监听器）
   clear(right);
   right.classList.add("svc-panel");
   const head = h("div", { class: "svc-panel-head svc-col" });
@@ -991,7 +1021,7 @@ function saveEditsViewState(sid: string | null) {
   const detail = editsRight.querySelector(".svc-detail") as HTMLElement | null;
   const wcBodyEl = wcLeft.querySelector(".svc-panel-body") as HTMLElement | null;
   const st: EditViewState = {
-    view: activeView,
+    view: activeView === "settings" ? preSettingsView : activeView, // 设置页不算业务视图，保存离开前的页签
     filter: editsFilter,
     groupBy: editsGroupBy,
     typeFilter: editsTypeFilter,
@@ -1106,6 +1136,8 @@ function capSessionEditsCache(keepKey: string) {
 function pollEdits() {
   if (activeView !== "edits" || !sessionId || editsLoading) return;
   if (document.visibilityState !== "visible") return;
+  // 下拉弹层打开期间不重绘右栏（否则打开中的弹层会被刷新销毁）
+  if (closeOpenSelect) return;
   const ae = document.activeElement;
   if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) return;
   const sid = sessionId;
@@ -1425,6 +1457,7 @@ function buildTurnNumbers(edits: AnyRecord[]): Map<string, number> {
 }
 // 按轮次模式的右栏：选中回合的全部文件合并为一个 paintDetail（多文件自动主从/全文/全文定位全部复用）
 function paintEditsTurnRight() {
+  if (editsGroupBy !== "turn") return; // 全文 /read 异步回调可能晚于模式切换到达，过期回调不得覆写当前右栏
   detailNav = null;
   const edits = editsEntries ?? [];
   const shown: number[] = [];
@@ -1448,7 +1481,8 @@ function paintEditsTurnRight() {
   const first = edits[idxs[0]], last = edits[idxs[idxs.length - 1]];
   paintDetail(editsRight, {
     title: `第 ${num} 轮 · ${idxs.length} 条改动 · ${fileCount} 文件`,
-    sub: `${kindText} · ${fullTime(Number(last.ts))} – ${fullTime(Number(first.ts))}${(st.added || st.deleted) ? ` · ${st.added > 0 ? "+" + st.added : ""}${st.deleted > 0 ? "−" + st.deleted : ""}` : ""}`,
+    when: fullTime(Number(first.ts)),
+    tip: `${kindText} · ${fullTime(Number(last.ts))} – ${fullTime(Number(first.ts))}`,
     files, activeFile: editsActiveFile, split: prefs.split, wrap: prefs.wrap,
     absPathOf: (f) => resolvePath(f.path, dir),
     note: "该轮次没有结构化 diff（通常是新建文件或 shell 命令改的）。",
@@ -1470,8 +1504,9 @@ function paintEditsRight() {
   const files = filesOfEdit(i);
   const files0 = Array.isArray(e.files) && e.files.length ? e.files.map(String) : [];
   paintDetail(editsRight, {
-    title: files0.length ? relTo(files0[0], dir) : String(e.tool),
-    sub: `${e.tool} · ${fullTime(Number(e.ts))}${files0.length > 1 ? ` · 共 ${files0.length} 个文件` : ""}${!e.diff && e.content ? " · 新建/整体写入，以下为写入内容" : ""}`,
+    // 行1 = 操作类型 · 时间（新建/整体写入附注）；行3 路径由 paintDetail 统一渲染当前文件全路径
+    title: `${e.tool}${!e.diff && e.content ? " · 新建/整体写入" : ""}${files0.length > 1 ? ` · 共 ${files0.length} 个文件` : ""}`,
+    when: fullTime(Number(e.ts)),
     files, activeFile: editsActiveFile, split: prefs.split, wrap: prefs.wrap,
     absPathOf: (f) => resolvePath(f.path, dir),
     note: e.deleted ? "该条为删除操作记录（bash 删除命令），文件已不存在，无 diff 可显示。" : "这条改动没有结构化 diff（通常是新建文件或 shell 命令改的），去「工作副本」视图看该文件与 BASE 的差异。",
@@ -1479,8 +1514,13 @@ function paintEditsRight() {
 }
 
 // 按文件模式的右栏：选中文件的全部修改轮次逐段回放（最新一轮在最上，轮次序号按时间正序）
+// 按文件回放：轮次以选择器挑看（只渲染选中轮次的 diff）——大多时候只看某一轮，
+// 全量渲染上百轮不可接受；默认选中最新一轮，选中项按 callId 锚定
+let fileRoundsFor: string | null = null;
+let fileRoundCallId: string | null = null;
 function paintEditsFileRight() {
   detailNav = null;
+  if (editsGroupBy !== "file") return; // 过期回调守卫：已切到其他分组时不覆写右栏
   const { head, body } = rightPanel(editsRight);
   if (!fileSelKey) {
     body.appendChild(h("div", { class: "svc-empty" }, (editsLayout === "bottom" || document.body.classList.contains("svc-narrow") ? "在上方" : "在左侧") + "选择一个文件，这里按修改轮次回放它的每次变更"));
@@ -1494,6 +1534,9 @@ function paintEditsFileRight() {
     return;
   }
   const sp = splitPath(fileSelKey);
+  // 切换文件时重置轮次选择（默认选中最新一轮）；选中轮次按 callId 锚定——
+  // 轮询插入新轮次时下标会漂移，用位置下标会让右栏静默跳到别的轮次
+  if (fileRoundsFor !== fileSelKey) { fileRoundsFor = fileSelKey; fileRoundCallId = null; }
   let added = 0, deleted = 0;
   const parsedRounds = rounds.map((i) => {
     const f = filesOfEdit(i)[0];
@@ -1501,47 +1544,51 @@ function paintEditsFileRight() {
     added += s.added; deleted += s.deleted;
     return f;
   });
-  // 头部：文件名 + 全轮次累计统计 + 并排/统一/换行视图控制 + 轮数 + 打开按钮
+  // 头部（与 paintDetail 同构，原型方案 A）：行1 文件名+轮数+累计统计 / 行2 工具栏（轮次选择器+视图控件+跳转+打开）/ 行3 路径
   const line1 = h("div", { class: "svc-row", style: "min-width:0" });
-  line1.appendChild(h("span", { class: "svc-head-path", title: fileSelKey }, sp.name));
+  line1.appendChild(h("span", { class: "svc-head-path", title: fileSelKey }, `${sp.name} · ${rounds.length} 轮 · ${fullTime(Number(edits[rounds[0]].ts))}`));
   if (added || deleted) line1.appendChild(h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + added), h("span", { class: "svc-stat-del" }, "−" + deleted)));
-  seg(line1, [
+  head.appendChild(line1);
+  const total = rounds.length;
+  // 轮次选择器：只渲染选中轮次的 diff——大多时候只看某一轮，全量渲染上百轮不可接受
+  let selPos = fileRoundCallId ? rounds.findIndex((i) => String(edits[i].callId ?? "") === fileRoundCallId) : 0;
+  if (selPos < 0) selPos = 0; // 锚定的轮次已不在清单（轮转/筛选）→ 回到最新一轮
+  const e = edits[rounds[selPos]];
+  const f = parsedRounds[selPos];
+  const labels = rounds.map((i, p) => {
+    const ee = edits[i]; const ff = parsedRounds[p]; const s2 = ff ? countChanges(ff) : { added: 0, deleted: 0 };
+    return { value: p, label: `第 ${total - p} 轮 · ${ee.tool}${childSuffix(ee)} · ${fullTime(Number(ee.ts))}`, stats: (s2.added || s2.deleted) ? `+${s2.added} −${s2.deleted}` : "" };
+  });
+  const curLabel = labels[selPos] ?? { value: selPos, label: "", stats: "" };
+  const pickRound = (pos: number) => { fileRoundCallId = String(edits[rounds[pos]].callId ?? ""); paintEditsFileRight(); };
+  const bar = h("div", { class: "svc-toolbar" });
+  bar.appendChild(makeSearchSelect({ ...curLabel, title: curLabel.label }, labels, pickRound));
+  seg(bar, [
     { label: "并排", on: prefs.split, onClick: () => { prefs.split = true; paintEditsFileRight(); } },
     { label: "统一", on: !prefs.split, onClick: () => { prefs.split = false; paintEditsFileRight(); } },
   ]);
-  line1.appendChild(h("button", { class: "svc-btn" + (prefs.wrap ? " svc-on" : ""), type: "button", "aria-pressed": prefs.wrap ? "true" : "false", onClick: () => { prefs.wrap = !prefs.wrap; paintEditsFileRight(); } }, "换行"));
+  bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.wrap ? " svc-on" : ""), type: "button", "aria-pressed": prefs.wrap ? "true" : "false", onClick: () => { prefs.wrap = !prefs.wrap; paintEditsFileRight(); } }, "换行"));
   if (/\.(md|markdown)$/i.test(fileSelKey)) {
-    line1.appendChild(h("button", { class: "svc-btn" + (prefs.mdPreview ? " svc-on" : ""), type: "button", title: "Markdown 变更以渲染预览显示（每轮展示变更后内容）", "aria-pressed": prefs.mdPreview ? "true" : "false", onClick: () => { prefs.mdPreview = !prefs.mdPreview; paintEditsFileRight(); } }, "预览"));
+    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.mdPreview ? " svc-on" : ""), type: "button", title: "Markdown 变更以渲染预览显示（每轮展示变更后内容）", "aria-pressed": prefs.mdPreview ? "true" : "false", onClick: () => { prefs.mdPreview = !prefs.mdPreview; paintEditsFileRight(); } }, "预览"));
   }
-  line1.appendChild(h("span", { class: "svc-pos" }, `${rounds.length} 轮`));
-  for (const b of openButtonsFor(fileSelKey)) line1.appendChild(b);
-  head.appendChild(line1);
+  const navSlot = h("span", { class: "svc-navslot" });
+  bar.appendChild(navSlot);
+  for (const b of openButtonsFor(fileSelKey)) bar.appendChild(b);
+  head.appendChild(bar);
   head.appendChild(h("div", { class: "svc-head-sub", title: fileSelKey }, fileSelKey));
-  const detail = h("div", { class: "svc-detail" });
-  body.appendChild(detail);
-  const total = rounds.length;
-  rounds.forEach((i, pos) => {
-    const e = edits[i];
-    const roundNo = total - pos; // journal 最新在前，序号按时间正序：最新一条 = 第 total 轮
-    const child = childSuffix(e);
-    const f = parsedRounds[pos];
-    const st = f ? countChanges(f) : { added: 0, deleted: 0 };
-    // 每轮一个 svc-round 容器：轮次头与其 diff 内容紧贴成一块（CSS 里去掉内层上边框与间距）
-    const wrap = h("div", { class: "svc-round" });
-    wrap.appendChild(h("div", { class: "svc-file-head" },
-      h("span", { class: "svc-path", title: fullTime(Number(e.ts)) }, `第 ${roundNo} 轮 · ${e.tool}${child} · ${fullTime(Number(e.ts))}`),
-      (st.added || st.deleted) ? h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + st.added), h("span", { class: "svc-stat-del" }, "−" + st.deleted)) : null));
-    const holder = h("div", null);
-    wrap.appendChild(holder);
-    detail.appendChild(wrap);
-    if (f) renderFileDiff(holder, f, { split: prefs.split, wrap: prefs.wrap, bare: true, openPath: () => fileSelKey ?? "", mdPreview: prefs.mdPreview });
-    else holder.appendChild(h("div", { class: "svc-file-note" }, "该轮没有结构化 diff（通常是新建/整体写入以外的 shell 修改）。"));
-  });
+  // 内容区：唯一滚动容器（不套不可滚的外壳，保证 ".svc-detail" 查找命中的是真正在滚的元素）
+  const content = h("div", { class: "svc-detail", style: "flex:1;min-height:0" });
+  body.appendChild(content);
+  if (f) renderFileDiff(content, f, { split: prefs.split, wrap: prefs.wrap, bare: true, mdPreview: prefs.mdPreview });
+  else content.appendChild(h("div", { class: "svc-file-note" }, "该轮没有结构化 diff（通常是新建/整体写入以外的 shell 修改）。"));
+  // 键盘 ↑↓ 在轮次间切换（与文件选择器一致）
+  if (total > 1) {
+    detailNav = (delta) => { const next = Math.max(0, Math.min(total - 1, selPos + delta)); if (next !== selPos) pickRound(next); };
+  }
   if (pendingRightScroll != null) {
-    const d = detail;
     const t = pendingRightScroll;
     pendingRightScroll = null;
-    requestAnimationFrame(() => { d.scrollTop = t; });
+    requestAnimationFrame(() => { content.scrollTop = t; });
   }
 }
 
@@ -1689,7 +1736,7 @@ function paintWcRight() {
   }
   const files = wcParsed.get(wcSelected) ?? [];
   paintDetail(wcRight, {
-    title: relTo(wcSelected, wcDir), sub: "工作副本 vs BASE", files, activeFile: wcActiveFile,
+    title: `${relTo(wcSelected, wcDir)} · 工作副本 vs BASE`, files, activeFile: wcActiveFile,
     split: prefs.split, wrap: prefs.wrap,
     absPathOf: (f) => resolvePath(f.path, wcDir),
     note: (wcRight as any)._err ? ("svn diff 失败：" + (wcRight as any)._err) : "该文件没有可显示的文本差异。",
@@ -2013,13 +2060,6 @@ function renderFullFileInto(host: HTMLElement, file: File, abs: string, opts: { 
   if (cached.binary) { host.appendChild(h("div", { class: "svc-file-note" }, "二进制文件，无法全文对照。")); return; }
   const lang = langOf(file.path);
   const stats = countChanges(file);
-  // 文件头与非全文模式同款（路径 + 增删统计 + 打开按钮），统一各模式标题显示
-  const head = h("div", { class: "svc-file-head" },
-    h("span", { class: "svc-path", title: file.path }, file.path),
-    stats.added || stats.deleted
-      ? h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + stats.added), h("span", { class: "svc-stat-del" }, "−" + stats.deleted))
-      : null,
-    ...openButtonsFor(abs));
   // 专用容器（不用 svc-fileview-body——堆叠模式下它会带 overflow 样式，抢占 sticky 的滚动参照导致导航贴不住）
   // 全文模式恒换行：没有横向滚动容器，不换行长行会被裁剪
   const body = h("div", { class: "svc-fullbody svc-wrap" });
@@ -2040,18 +2080,25 @@ function renderFullFileInto(host: HTMLElement, file: File, abs: string, opts: { 
     body.appendChild(div);
   }
   fullNav.els = changeEls;
-  fullNav.scroller = scrollParentOf(host);
   fullNav.idx = Math.min(fullNav.idx, Math.max(0, changeEls.length - 1));
   if (opts.bare) {
-    host.appendChild(body); // 主从模式：viewBar 已在宿主显示文件信息，只填内容
+    host.appendChild(body); // 统一结构：路径/统计/打开按钮已在右栏头部，这里只填内容
   } else {
-    // 堆叠模式：与非全文模式同款卡片壳（svc-file 头 + 内容）；flex:none 防止作为
-    // flex 子项时被压扁（overflow:hidden 的子项自动最小高度=0，会被压到容器高并裁掉内容）
+    // 卡片壳模式（svc-file 头 + 内容）；flex:none 防止作为 flex 子项时被压扁
+    // （overflow:hidden 的子项自动最小高度=0，会被压到容器高并裁掉内容）
+    const head = h("div", { class: "svc-file-head" },
+      h("span", { class: "svc-path", title: file.path }, file.path),
+      stats.added || stats.deleted
+        ? h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + stats.added), h("span", { class: "svc-stat-del" }, "−" + stats.deleted))
+        : null,
+      ...openButtonsFor(abs));
     const section = h("section", { class: "svc-file svc-full-sec" });
     section.appendChild(head);
     section.appendChild(body);
     host.appendChild(section);
   }
+  // 滚动容器必须在内容挂载后判定：挂载前内容为空，"真正在滚"（scrollHeight>clientHeight）不成立会抓错祖先
+  fullNav.scroller = scrollParentOf(changeEls[0] ?? body);
 }
 // 最近查看的文件清单（新→旧，持久化为 /pref 的 JSON 串，按会话隔离——key 带 sessionId）：
 // 与检索结果合并渲染，免去重复找文件
@@ -2490,6 +2537,7 @@ function switchSessionContext(prevSid: string | null): "edits" | "wc" | "file" {
   editsLoading = false;
   resetWcData();
   wcDir = dir;
+  fileRoundsFor = null; fileRoundCallId = null; // 轮次选择按会话隔离（同路径文件不继承上个会话的选中轮次）
   void loadFileRecents().then(() => { if (activeView === "file") paintFileResults(); }); // 最近清单按会话隔离：切会话重载
   return restoredView;
 }

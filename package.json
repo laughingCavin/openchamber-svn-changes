@@ -1,7 +1,7 @@
 {
   "name": "svn-changes",
   "version": "1.1.1",
-  "description": "会话变更：回放当前会话的 AI 逐次改动 + 工作副本 SVN 视角 + Everything 文件查看（OpenChamber 扩展）",
+  "description": "SVN Changes: replay every AI file edit of the session and review the SVN working copy vs BASE, with an Everything-powered file viewer. Chinese interface. (OpenChamber extension for Subversion working copies)",
   "license": "MIT",
   "repository": {
     "type": "git",

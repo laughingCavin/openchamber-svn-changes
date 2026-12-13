@@ -137,7 +137,7 @@
       /* body: left card | splitter | right card */
       .svc-body { flex: 1; min-height: 0; display: flex; }
       .svc-left { flex: none; min-width: 220px; }
-      /* 「AI 每次改动」上下分栏变体：左列表在上（高度内联），详情占满剩余高度 */
+      /* 上下分栏变体（AI 每次改动 / 工作副本共用）：左列表在上（高度内联），详情占满剩余高度 */
       .svc-body.svc-body-vert { flex-direction: column; }
       .svc-body.svc-body-vert .svc-left { width: auto; min-width: 0; flex: none; }
       .svc-body.svc-body-vert .svc-right { min-height: 0; }
@@ -180,6 +180,10 @@
       .svc-chev { display: inline-block; flex: none; width: 10px; font-size: 9px; text-align: center; color: var(--svc-tert); transition: transform .12s; }
       .svc-chev-off { transform: rotate(-90deg); }
       .svc-dayhead-cnt { font-weight: 500; letter-spacing: 0; font-variant-numeric: tabular-nums; color: var(--svc-tert); }
+      .svc-tree-dir { box-sizing: border-box; width: 100%; display: flex; align-items: center; gap: 6px; padding: 3.5px 9px; border: none; background: transparent; color: var(--svc-mut); border-radius: 6px; font: inherit; font-size: 12px; cursor: pointer; text-align: left; transition: background .13s; }
+      .svc-tree-dir:hover { background: var(--svc-bg-2); color: inherit; }
+      .svc-tree-dir svg { flex: none; opacity: .7; }
+      .svc-tree-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--svc-mono); font-weight: 500; }
       .svc-card { position: relative; box-sizing: border-box; width: 100%; text-align: left; font: inherit; border: none; background: transparent; color: inherit; border-radius: 8px; padding: 4px 9px; cursor: pointer; display: flex; flex-direction: column; transition: background .13s; }
       .svc-card:hover { background: var(--svc-bg-2); }
       /* 选中态向 Chamber 原生树靠拢：整行浅主题色底，无边框无侧条 */
@@ -292,7 +296,7 @@
       .tok-str { color: var(--oc-syntax-string, var(--svc-warn)); } .tok-num { color: var(--oc-syntax-number, var(--svc-info)); } .tok-cmt { color: var(--oc-syntax-comment, var(--svc-tert)); font-style: italic; }
       .svc-btn.svc-actbtn { border-color: transparent; }
       .svc-btn.svc-actbtn:hover:not(:disabled) { border-color: var(--svc-line); background: var(--svc-bg-2); }
-      .svc-btn:focus-visible, .svc-card:focus-visible, .svc-chip:focus-visible, .svc-popsel-item:focus-visible { outline: 2px solid var(--svc-accent); outline-offset: 1px; }
+      .svc-btn:focus-visible, .svc-card:focus-visible, .svc-tree-dir:focus-visible, .svc-chip:focus-visible, .svc-popsel-item:focus-visible { outline: 2px solid var(--svc-accent); outline-offset: 1px; }
       /* ===== 空态结构化：图标 + 标题 + 说明的居中块（替代孤行文字） ===== */
       .svc-empty-box { max-width: 440px; display: flex; flex-direction: column; align-items: center; gap: 9px; }
       .svc-empty-box svg { opacity: .45; }

@@ -16620,12 +16620,10 @@ ${GUEST_UI_LOOK_CSS}`;
   var editsBottomH = 340;
   var editsLayoutSeg = null;
   var editsSplitterEl = null;
-  function applyWidths() {
-    wcLeft.style.width = leftWidth + "px";
-    fileLeft.style.width = leftWidth + "px";
-    const eBody = editsLeft.parentElement;
-    if (eBody) eBody.classList.toggle("svc-body-vert", editsLayout === "bottom");
-    const sp = editsSplitterEl;
+  var wcSplitterEl = null;
+  function applyPaneLayout(leftEl, sp) {
+    const bodyEl = leftEl.parentElement;
+    if (bodyEl) bodyEl.classList.toggle("svc-body-vert", editsLayout === "bottom");
     if (sp) {
       sp.classList.toggle("svc-splitter-h", editsLayout === "bottom");
       if (editsLayout === "bottom") {
@@ -16639,12 +16637,17 @@ ${GUEST_UI_LOOK_CSS}`;
       }
     }
     if (editsLayout === "side") {
-      editsLeft.style.width = leftWidth + "px";
-      editsLeft.style.height = "";
+      leftEl.style.width = leftWidth + "px";
+      leftEl.style.height = "";
     } else {
-      editsLeft.style.width = "";
-      editsLeft.style.height = editsBottomH + "px";
+      leftEl.style.width = "";
+      leftEl.style.height = editsBottomH + "px";
     }
+  }
+  function applyWidths() {
+    fileLeft.style.width = leftWidth + "px";
+    applyPaneLayout(editsLeft, editsSplitterEl);
+    applyPaneLayout(wcLeft, wcSplitterEl);
     if (editsLayoutSeg) {
       for (const btn of Array.from(editsLayoutSeg.children)) {
         btn.classList.toggle("svc-on", btn.dataset.mode === editsLayout);
@@ -17116,8 +17119,12 @@ ${GUEST_UI_LOOK_CSS}`;
   var wcDiffSeq = 0;
   var wcSelected = null;
   var wcFilter = "";
+  var wcGroupBy = "type";
+  var wcTypeFilter = "all";
   var wcActiveFile = 0;
   var wcParsed = /* @__PURE__ */ new Map();
+  var wcErrors = /* @__PURE__ */ new Map();
+  var wcTreeCollapsed = /* @__PURE__ */ new Map();
   var wcDiffLoading = false;
   function relTo(p, base2) {
     if (!base2) return p;
@@ -17326,13 +17333,73 @@ ${GUEST_UI_LOOK_CSS}`;
     right.appendChild(body);
     return { head, body };
   }
+  function copyIcon() {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "13");
+    svg.setAttribute("height", "13");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    const rect = document.createElementNS(ns, "rect");
+    rect.setAttribute("x", "9");
+    rect.setAttribute("y", "9");
+    rect.setAttribute("width", "13");
+    rect.setAttribute("height", "13");
+    rect.setAttribute("rx", "2");
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1");
+    svg.appendChild(rect);
+    svg.appendChild(p);
+    return svg;
+  }
+  function folderIcon() {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "13");
+    svg.setAttribute("height", "13");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.9");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z");
+    svg.appendChild(p);
+    return svg;
+  }
+  async function copyTextToClipboard(text2) {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text2);
+        return true;
+      }
+    } catch {
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text2;
+      ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
   var groupCollapsedState = /* @__PURE__ */ new Map();
-  function groupedCards(container, scope, groups, onToggle, expandAll = false) {
+  function groupedCards(container, scope, groups, onToggle, expandAll = false, defaultExpandAll = false) {
     let first = true;
     for (const g of groups) {
       if (g.cards.length === 0) continue;
       const k = scope + ":" + g.key;
-      const collapsed = expandAll ? false : groupCollapsedState.get(k) ?? !first;
+      const collapsed = expandAll ? false : groupCollapsedState.get(k) ?? (defaultExpandAll ? false : !first);
       container.appendChild(h(
         "div",
         { class: "svc-dayhead svc-dayhead-tgl", role: "button", title: collapsed ? "\u5C55\u5F00\u8FD9\u4E00\u7EC4" : "\u6536\u8D77\u8FD9\u4E00\u7EC4", onClick: () => {
@@ -17565,6 +17632,8 @@ ${GUEST_UI_LOOK_CSS}`;
       rightScroll: detail ? detail.scrollTop : 0,
       wcSelected,
       wcFilter,
+      wcGroupBy,
+      wcTypeFilter,
       wcActiveFile,
       wcLeftScroll: wcBodyEl ? wcBodyEl.scrollTop : 0
     };
@@ -17591,6 +17660,8 @@ ${GUEST_UI_LOOK_CSS}`;
     pendingRightScroll = st ? st.rightScroll : null;
     wcSelected = st?.wcSelected ?? null;
     wcFilter = st?.wcFilter ?? "";
+    wcGroupBy = st?.wcGroupBy ?? "type";
+    wcTypeFilter = st?.wcTypeFilter ?? "all";
     wcActiveFile = st?.wcActiveFile ?? 0;
     pendingWcLeftScroll = st ? st.wcLeftScroll : null;
     return view;
@@ -18434,6 +18505,7 @@ ${GUEST_UI_LOOK_CSS}`;
     wcScanSeq++;
     wcDiffSeq++;
     wcParsed.clear();
+    wcErrors.clear();
     wcDiffLoading = false;
   }
   async function scanWcSession() {
@@ -18483,7 +18555,8 @@ ${GUEST_UI_LOOK_CSS}`;
         wcEntries = r.entries ?? [];
         wcTruncated = !!r.truncated;
         paintWcLeft();
-        if (want) openWcFileDiff(want);
+        const reopen = wcSelected ?? want;
+        if (reopen && !wcParsed.has(reopen)) openWcFileDiff(reopen);
       }
     }, (e) => {
       if (seq !== wcScanSeq) return;
@@ -18491,6 +18564,26 @@ ${GUEST_UI_LOOK_CSS}`;
       wcError = String(e?.message ?? e);
       dbg("wc-scan-error", { error: wcError });
       paintWcLeft();
+    });
+  }
+  var WC_KIND_LABEL = { modified: "\u4FEE\u6539", added: "\u65B0\u589E", deleted: "\u5220\u9664", replaced: "\u66FF\u6362", conflicted: "\u51B2\u7A81" };
+  function normWcKind(item) {
+    if (item === "unversioned") return "added";
+    if (item === "missing") return "deleted";
+    if (item === "modified" || item === "added" || item === "deleted" || item === "replaced" || item === "conflicted") return item;
+    return "modified";
+  }
+  function wcFilteredEntries() {
+    const all = wcEntries ?? [];
+    const q = wcFilter.trim().replace(/\\/g, "/").toLowerCase();
+    return all.filter((en) => {
+      if (wcTypeFilter !== "all" && normWcKind(en.item) !== wcTypeFilter) return false;
+      if (q) {
+        const rel = relTo(en.path, wcDir).replace(/\\/g, "/").toLowerCase();
+        const full = en.path.replace(/\\/g, "/").toLowerCase();
+        if (!rel.includes(q) && !full.includes(q)) return false;
+      }
+      return true;
     });
   }
   function paintWcLeft() {
@@ -18512,8 +18605,148 @@ ${GUEST_UI_LOOK_CSS}`;
       wcFilter = v2;
       paintWcBody();
     }));
-    head.appendChild(h("span", { class: "svc-pos", title: "\u6539\u52A8\u6570" }, String(wcEntries.length)));
+    head.appendChild(h("span", { class: "svc-pos", title: "\u6539\u52A8\u6570", "data-wc-count": "1" }, String(wcEntries.length)));
+    const copyBtn = h("button", { class: "svc-btn svc-openbtn svc-actbtn", type: "button", "data-wc-copy": "1", title: "\u590D\u5236\u5F53\u524D\u5217\u8868\u7684\u76F8\u5BF9\u8DEF\u5F84\u6E05\u5355", onClick: () => {
+      const list2 = wcFilteredEntries();
+      if (list2.length === 0) return;
+      const text2 = list2.map((en) => relTo(en.path, wcDir).replace(/\\/g, "/")).join("\n");
+      void copyTextToClipboard(text2).then((ok) => {
+        if (ok) {
+          copyBtn.textContent = "\u2713";
+          setTimeout(() => {
+            clear(copyBtn);
+            copyBtn.appendChild(copyIcon());
+          }, 1200);
+          void host.toast({ kind: "success", message: `\u5DF2\u590D\u5236 ${list2.length} \u6761\u6587\u4EF6\u8DEF\u5F84` });
+        } else {
+          void host.toast({ kind: "error", message: "\u590D\u5236\u5931\u8D25\uFF08\u526A\u8D34\u677F\u4E0D\u53EF\u7528\uFF09" });
+        }
+      });
+    } }, copyIcon());
+    head.appendChild(copyBtn);
+    const bar = h("div", { style: "flex:1 1 100%;display:flex;gap:4px;flex-wrap:wrap;align-items:center;min-width:0" });
+    const refilter = (apply) => {
+      apply();
+      paintWcLeft();
+    };
+    seg(bar, [
+      { label: "\u6309\u7C7B\u578B", on: wcGroupBy === "type", onClick: () => refilter(() => {
+        wcGroupBy = "type";
+      }) },
+      { label: "\u6309\u76EE\u5F55", on: wcGroupBy === "dir", onClick: () => refilter(() => {
+        wcGroupBy = "dir";
+      }) },
+      { label: "\u76EE\u5F55\u6811", on: wcGroupBy === "tree", onClick: () => refilter(() => {
+        wcGroupBy = "tree";
+      }) }
+    ]);
+    const presentKinds = new Set(wcEntries.map((en) => normWcKind(en.item)));
+    const filterItems = [
+      { label: "\u5168\u90E8", on: wcTypeFilter === "all", onClick: () => refilter(() => {
+        wcTypeFilter = "all";
+      }) },
+      { label: "\u4FEE\u6539", on: wcTypeFilter === "modified", onClick: () => refilter(() => {
+        wcTypeFilter = "modified";
+      }) },
+      { label: "\u65B0\u589E", on: wcTypeFilter === "added", onClick: () => refilter(() => {
+        wcTypeFilter = "added";
+      }) },
+      { label: "\u5220\u9664", on: wcTypeFilter === "deleted", onClick: () => refilter(() => {
+        wcTypeFilter = "deleted";
+      }) }
+    ];
+    if (presentKinds.has("replaced") || wcTypeFilter === "replaced") {
+      filterItems.push({ label: "\u66FF\u6362", on: wcTypeFilter === "replaced", onClick: () => refilter(() => {
+        wcTypeFilter = "replaced";
+      }) });
+    }
+    if (presentKinds.has("conflicted") || wcTypeFilter === "conflicted") {
+      filterItems.push({ label: "\u51B2\u7A81", on: wcTypeFilter === "conflicted", onClick: () => refilter(() => {
+        wcTypeFilter = "conflicted";
+      }) });
+    }
+    seg(bar, filterItems);
+    head.appendChild(bar);
     paintWcBody();
+  }
+  function renderWcTree(body, shown, forceExpand, defaultExpandAll) {
+    const rootNode = { name: "", fullPath: "", dirs: /* @__PURE__ */ new Map(), files: [], count: 0 };
+    for (const en of shown) {
+      const rel = relTo(en.path, wcDir).replace(/\\/g, "/").replace(/^\/+/, "");
+      const parts = rel.split("/").filter(Boolean);
+      const fileName = parts.pop() || rel;
+      let cur = rootNode;
+      let acc = "";
+      for (const segName of parts) {
+        acc = acc ? `${acc}/${segName}` : segName;
+        let next = cur.dirs.get(segName);
+        if (!next) {
+          next = { name: segName, fullPath: acc, dirs: /* @__PURE__ */ new Map(), files: [], count: 0 };
+          cur.dirs.set(segName, next);
+        }
+        cur = next;
+      }
+      cur.files.push({ en, name: fileName, kind: normWcKind(en.item) });
+    }
+    const compactAndCount = (node, isRoot) => {
+      if (!isRoot) {
+        while (node.files.length === 0 && node.dirs.size === 1) {
+          const only = node.dirs.values().next().value;
+          node.name = `${node.name}/${only.name}`;
+          node.fullPath = only.fullPath;
+          node.dirs = only.dirs;
+          node.files = only.files;
+        }
+      }
+      let total = node.files.length;
+      for (const child of node.dirs.values()) total += compactAndCount(child, false);
+      node.count = total;
+      return total;
+    };
+    compactAndCount(rootNode, true);
+    const renderFileRow = (item, depth) => {
+      const b = statusBadge(item.kind);
+      const k = wcEntries.indexOf(item.en);
+      const pad = 9 + depth * 14;
+      const label = WC_KIND_LABEL[item.kind] ?? item.kind;
+      const tip = item.en.item === "unversioned" ? `${item.en.path} \xB7 \u672A\u53D7\u63A7\u65B0\u589E` : `${item.en.path} \xB7 ${label}`;
+      body.appendChild(h(
+        "button",
+        { class: "svc-card" + (wcSelected === item.en.path ? " svc-on" : ""), type: "button", style: `padding-left:${pad}px`, "data-k": String(k), title: tip, onClick: () => openWcFileDiff(item.en.path) },
+        h(
+          "div",
+          { class: "svc-card-meta" },
+          h("span", { class: "svc-act svc-act-" + b.cls }, b.letter),
+          h("span", { class: "svc-card-path" }, item.name)
+        )
+      ));
+    };
+    let firstTopDir = true;
+    const walk = (node, depth) => {
+      const sortedDirs = Array.from(node.dirs.values()).sort((a, b) => a.name.localeCompare(b.name, void 0, { sensitivity: "base" }));
+      for (const d of sortedDirs) {
+        const defaultCollapsed = defaultExpandAll ? false : depth === 0 ? !firstTopDir : true;
+        if (depth === 0) firstTopDir = false;
+        const collapsed = forceExpand ? false : wcTreeCollapsed.get(d.fullPath) ?? defaultCollapsed;
+        const pad = 6 + depth * 14;
+        body.appendChild(h(
+          "button",
+          { class: "svc-tree-dir", type: "button", style: `padding-left:${pad}px`, title: `${d.fullPath}\uFF08${d.count} \u4E2A\u6587\u4EF6\uFF09`, onClick: () => {
+            if (forceExpand) return;
+            wcTreeCollapsed.set(d.fullPath, !collapsed);
+            paintWcBody();
+          } },
+          h("span", { class: "svc-chev" + (collapsed ? " svc-chev-off" : "") }, "\u25BE"),
+          folderIcon(),
+          h("span", { class: "svc-tree-name" }, d.name),
+          h("span", { class: "svc-dayhead-cnt" }, String(d.count))
+        ));
+        if (!collapsed) walk(d, depth + 1);
+      }
+      const sortedFiles = [...node.files].sort((a, b) => a.name.localeCompare(b.name, void 0, { sensitivity: "base" }));
+      for (const f of sortedFiles) renderFileRow(f, depth);
+    };
+    walk(rootNode, 0);
   }
   function paintWcBody() {
     const body = wcLeft.querySelector(".svc-panel-body");
@@ -18524,34 +18757,75 @@ ${GUEST_UI_LOOK_CSS}`;
     const keep = takeBodyKeep(body);
     clear(body);
     const all = wcEntries;
-    const q = wcFilter.trim().toLowerCase();
-    const shown = q ? all.filter((en) => en.path.toLowerCase().includes(q)) : all;
+    const shown = wcFilteredEntries();
+    const filtered = !!wcFilter.trim() || wcTypeFilter !== "all";
+    const cnt = wcLeft.querySelector("[data-wc-count]");
+    if (cnt) cnt.textContent = filtered ? `${shown.length}/${all.length}` : String(all.length);
+    const copyBtn = wcLeft.querySelector("[data-wc-copy]");
+    if (copyBtn) copyBtn.disabled = shown.length === 0;
     if (shown.length === 0) {
       body.appendChild(h("div", { class: "svc-empty" }, all.length === 0 ? "\u672C\u4F1A\u8BDD\u6CA1\u6709\u5F85\u5173\u6CE8\u7684\u6539\u52A8\uFF08\u6587\u4EF6\u4E0E BASE \u4E00\u81F4\uFF09" : "\u6CA1\u6709\u5339\u914D\u7684\u6587\u4EF6"));
       return;
     }
     if (wcTruncated) body.appendChild(h("div", { class: "svc-note" }, "\u6539\u52A8\u8FC7\u591A\uFF0C\u4EC5\u663E\u793A\u524D 500 \u6761\u3002"));
-    const normItem = (item) => item === "unversioned" ? "added" : item === "missing" ? "deleted" : item;
-    const order = ["modified", "added", "deleted", "replaced", "conflicted"];
-    const groups = [];
-    const labelOf = { modified: "\u4FEE\u6539", added: "\u65B0\u589E", deleted: "\u5220\u9664", replaced: "\u66FF\u6362", conflicted: "\u51B2\u7A81" };
-    for (const item of order) {
-      const cards = [];
+    const forceExpand = !!wcFilter.trim();
+    const defaultExpandAll = shown.length <= 30;
+    if (wcGroupBy === "tree") {
+      renderWcTree(body, shown, forceExpand, defaultExpandAll);
+    } else if (wcGroupBy === "dir") {
+      const byDir = /* @__PURE__ */ new Map();
       for (const en of shown) {
-        const kind = normItem(en.item);
-        if (kind !== item) continue;
-        const b = statusBadge(kind);
-        const sp = splitPath(relTo(en.path, wcDir));
-        const k = wcEntries.indexOf(en);
-        cards.push(h(
-          "button",
-          { class: "svc-card" + (wcSelected === en.path ? " svc-on" : ""), type: "button", "data-k": String(k), title: `${en.path} \xB7 ${labelOf[item] ?? kind}`, onClick: () => openWcFileDiff(en.path) },
-          h("div", { class: "svc-card-meta" }, h("span", { class: "svc-act svc-act-" + b.cls }, b.letter), h("span", { class: "svc-card-path" }, sp.name), h("span", { class: "svc-dir", title: sp.parent }, sp.parent))
-        ));
+        const rel = relTo(en.path, wcDir).replace(/\\/g, "/");
+        const slash = rel.lastIndexOf("/");
+        const dk = slash >= 0 ? rel.slice(0, slash) : "(\u6839\u76EE\u5F55)";
+        let arr = byDir.get(dk);
+        if (!arr) {
+          arr = [];
+          byDir.set(dk, arr);
+        }
+        arr.push(en);
       }
-      if (cards.length) groups.push({ key: item, title: labelOf[item], cards });
+      const dirKeys = Array.from(byDir.keys()).sort((a, b) => a === "(\u6839\u76EE\u5F55)" ? -1 : b === "(\u6839\u76EE\u5F55)" ? 1 : a.localeCompare(b, void 0, { sensitivity: "base" }));
+      const groups = [];
+      for (const dk of dirKeys) {
+        const list2 = byDir.get(dk).slice().sort((a, b) => splitPath(a.path).name.localeCompare(splitPath(b.path).name, void 0, { sensitivity: "base" }));
+        const cards = list2.map((en) => {
+          const kind = normWcKind(en.item);
+          const b = statusBadge(kind);
+          const sp = splitPath(relTo(en.path, wcDir));
+          const k = wcEntries.indexOf(en);
+          const tip = en.item === "unversioned" ? `${en.path} \xB7 \u672A\u53D7\u63A7\u65B0\u589E` : `${en.path} \xB7 ${WC_KIND_LABEL[kind] ?? kind}`;
+          return h(
+            "button",
+            { class: "svc-card" + (wcSelected === en.path ? " svc-on" : ""), type: "button", "data-k": String(k), title: tip, onClick: () => openWcFileDiff(en.path) },
+            h("div", { class: "svc-card-meta" }, h("span", { class: "svc-act svc-act-" + b.cls }, b.letter), h("span", { class: "svc-card-path" }, sp.name))
+          );
+        });
+        groups.push({ key: dk, title: dk, cards });
+      }
+      groupedCards(body, "wc-dir", groups, paintWcBody, forceExpand, defaultExpandAll);
+    } else {
+      const order = ["modified", "added", "deleted", "replaced", "conflicted"];
+      const groups = [];
+      for (const item of order) {
+        const cards = [];
+        for (const en of shown) {
+          const kind = normWcKind(en.item);
+          if (kind !== item) continue;
+          const b = statusBadge(kind);
+          const sp = splitPath(relTo(en.path, wcDir));
+          const k = wcEntries.indexOf(en);
+          const tip = en.item === "unversioned" ? `${en.path} \xB7 \u672A\u53D7\u63A7\u65B0\u589E` : `${en.path} \xB7 ${WC_KIND_LABEL[item] ?? kind}`;
+          cards.push(h(
+            "button",
+            { class: "svc-card" + (wcSelected === en.path ? " svc-on" : ""), type: "button", "data-k": String(k), title: tip, onClick: () => openWcFileDiff(en.path) },
+            h("div", { class: "svc-card-meta" }, h("span", { class: "svc-act svc-act-" + b.cls }, b.letter), h("span", { class: "svc-card-path" }, sp.name), h("span", { class: "svc-dir", title: sp.parent }, sp.parent))
+          ));
+        }
+        if (cards.length) groups.push({ key: item, title: WC_KIND_LABEL[item], cards });
+      }
+      groupedCards(body, "wc", groups, paintWcBody, forceExpand, defaultExpandAll);
     }
-    groupedCards(body, "wc", groups, paintWcBody, !!wcFilter.trim());
     if (pendingWcLeftScroll != null) {
       const t = pendingWcLeftScroll;
       pendingWcLeftScroll = null;
@@ -18564,35 +18838,93 @@ ${GUEST_UI_LOOK_CSS}`;
       });
     }
   }
-  function openWcFileDiff(path) {
-    if (!wcDir) return;
-    selectWc(path);
-    const cached = wcParsed.get(path);
-    if (cached) {
+  function loadWcAddedAsDiff(path, seq, label) {
+    const abs = resolvePath(path, wcDir);
+    if (!abs) {
+      wcDiffLoading = false;
+      wcErrors.delete(path);
+      wcParsed.set(path, [{ path, kind: "raw", hunks: [], raw: ["\uFF08\u65E0\u6CD5\u89E3\u6790\u8BE5\u65B0\u589E\u6587\u4EF6\u7684\u672C\u5730\u8DEF\u5F84\uFF09"] }]);
       paintWcRight();
       return;
     }
-    const seq = ++wcDiffSeq;
-    wcDiffLoading = true;
-    paintWcRight();
-    void svc("/svn-diff", { directory: wcDir, path }).then((r) => {
+    void svc("/read", { path: abs }).then((r) => {
       if (seq !== wcDiffSeq || wcSelected !== path) return;
       wcDiffLoading = false;
       if (r.error) {
-        wcParsed.set(path, []);
-        wcRight._err = r.error;
+        wcParsed.delete(path);
+        wcErrors.set(path, String(r.error));
+      } else if (r.binary) {
+        wcErrors.delete(path);
+        wcParsed.set(path, [{ path, kind: "binary", hunks: [] }]);
       } else {
-        const text2 = (r.diff ?? "").length ? r.diff : "";
-        const files = text2 ? parseUnifiedDiff(text2) : [];
-        if (files.length === 0) files.push({ path, kind: "raw", hunks: [], raw: ["\uFF08\u8BE5\u6587\u4EF6\u76F8\u5BF9 BASE \u65E0\u6587\u672C\u5DEE\u5F02\u2014\u2014\u53EF\u80FD\u53EA\u6539\u4E86\u5C5E\u6027\u6216\u5C1A\u672A\u4FDD\u5B58\uFF09"] });
-        wcParsed.set(path, files);
+        wcErrors.delete(path);
+        const text2 = r.text ?? "";
+        const allLines = text2.replace(/\r\n/g, "\n").split("\n");
+        const LINE_CAP = 3e3;
+        const lines = allLines.length > LINE_CAP ? allLines.slice(0, LINE_CAP) : allLines;
+        const clipped = r.truncated || allLines.length > LINE_CAP;
+        const suffix = clipped ? `${label}\uFF0C\u4EC5\u5C55\u793A\u524D ${lines.length} \u884C` : label;
+        wcParsed.set(path, [{
+          path,
+          kind: "text",
+          hunks: [{ header: `@@ -0,0 +1,${lines.length} @@ (${suffix})`, oldStart: 0, oldCount: 0, newStart: 1, newCount: lines.length, lines: lines.map((s) => ({ t: "+", s })) }]
+        }]);
       }
       paintWcRight();
     }, (e) => {
-      if (seq !== wcDiffSeq) return;
+      if (seq !== wcDiffSeq || wcSelected !== path) return;
       wcDiffLoading = false;
-      wcParsed.set(path, []);
-      wcRight._err = String(e?.message ?? e);
+      wcParsed.delete(path);
+      wcErrors.set(path, String(e?.message ?? e));
+      paintWcRight();
+    });
+  }
+  function openWcFileDiff(path) {
+    if (!wcDir) return;
+    selectWc(path);
+    const seq = ++wcDiffSeq;
+    const cached = wcParsed.get(path);
+    if (cached) {
+      wcDiffLoading = false;
+      paintWcRight();
+      return;
+    }
+    wcDiffLoading = true;
+    paintWcRight();
+    const entry = wcEntries?.find((en) => en.path === path);
+    if (entry?.item === "unversioned") {
+      loadWcAddedAsDiff(path, seq, "\u672A\u53D7\u63A7\u65B0\u589E\u6587\u4EF6");
+      return;
+    }
+    void svc("/svn-diff", { directory: wcDir, path }).then((r) => {
+      if (seq !== wcDiffSeq || wcSelected !== path) return;
+      if (r.error) {
+        wcDiffLoading = false;
+        wcParsed.delete(path);
+        wcErrors.set(path, String(r.error));
+        paintWcRight();
+        return;
+      }
+      wcErrors.delete(path);
+      const text2 = (r.diff ?? "").length ? r.diff : "";
+      const files = text2 ? parseUnifiedDiff(text2) : [];
+      if (files.length === 0 && entry?.item === "added") {
+        loadWcAddedAsDiff(path, seq, "\u65B0\u589E\u6587\u4EF6");
+        return;
+      }
+      wcDiffLoading = false;
+      if (files.length === 0 && !entry && wcState !== "ready") {
+        paintWcRight();
+        return;
+      }
+      if (files.length === 0) files.push({ path, kind: "raw", hunks: [], raw: ["\uFF08\u8BE5\u6587\u4EF6\u76F8\u5BF9 BASE \u65E0\u6587\u672C\u5DEE\u5F02\u2014\u2014\u53EF\u80FD\u53EA\u6539\u4E86\u5C5E\u6027\u6216\u5C1A\u672A\u4FDD\u5B58\uFF09"] });
+      wcParsed.set(path, files);
+      paintWcRight();
+    }, (e) => {
+      if (seq !== wcDiffSeq || wcSelected !== path) return;
+      wcDiffLoading = false;
+      wcParsed.delete(path);
+      wcErrors.set(path, String(e?.message ?? e));
       paintWcRight();
     });
   }
@@ -18600,10 +18932,11 @@ ${GUEST_UI_LOOK_CSS}`;
     if (!wcSelected || wcDiffLoading) {
       detailNav = null;
       const { body } = rightPanel(wcRight);
-      body.appendChild(h("div", { class: "svc-empty" }, wcSelected ? "svn diff\u2026" : "\u626B\u63CF\u540E\u5728\u5DE6\u4FA7\u9009\u62E9\u4E00\u4E2A\u6587\u4EF6\uFF0C\u8FD9\u91CC\u663E\u793A\u5B83\u5DE5\u4F5C\u526F\u672C vs BASE \u7684 diff"));
+      body.appendChild(h("div", { class: "svc-empty" }, wcSelected ? "svn diff\u2026" : editsLayout === "bottom" || document.body.classList.contains("svc-narrow") ? "\u626B\u63CF\u540E\u5728\u4E0A\u65B9\u9009\u62E9\u4E00\u4E2A\u6587\u4EF6\uFF0C\u8FD9\u91CC\u663E\u793A\u5B83\u5DE5\u4F5C\u526F\u672C vs BASE \u7684 diff" : "\u626B\u63CF\u540E\u5728\u5DE6\u4FA7\u9009\u62E9\u4E00\u4E2A\u6587\u4EF6\uFF0C\u8FD9\u91CC\u663E\u793A\u5B83\u5DE5\u4F5C\u526F\u672C vs BASE \u7684 diff"));
       return;
     }
     const files = wcParsed.get(wcSelected) ?? [];
+    const err = wcErrors.get(wcSelected);
     paintDetail(wcRight, {
       title: `${relTo(wcSelected, wcDir)} \xB7 \u5DE5\u4F5C\u526F\u672C vs BASE`,
       files,
@@ -18611,7 +18944,7 @@ ${GUEST_UI_LOOK_CSS}`;
       split: prefs.split,
       wrap: prefs.wrap,
       absPathOf: (f) => resolvePath(f.path, wcDir),
-      note: wcRight._err ? "svn diff \u5931\u8D25\uFF1A" + wcRight._err : "\u8BE5\u6587\u4EF6\u6CA1\u6709\u53EF\u663E\u793A\u7684\u6587\u672C\u5DEE\u5F02\u3002"
+      note: err ? "\u8BFB\u53D6\u5DEE\u5F02\u5931\u8D25\uFF1A" + err : "\u8BE5\u6587\u4EF6\u6CA1\u6709\u53EF\u663E\u793A\u7684\u6587\u672C\u5DEE\u5F02\u3002"
     }, () => paintWcRight(), (idx) => {
       wcActiveFile = idx;
       fullNav.idx = -1;
@@ -18809,7 +19142,7 @@ ${GUEST_UI_LOOK_CSS}`;
       } }
     ]);
     diffBlock.appendChild(h("div", { class: "svc-set-hint" }, "\u9ED8\u8BA4\u503C\u5BF9\u65B0\u6253\u5F00\u7684\u8BE6\u60C5\u751F\u6548\uFF1B\u8BE6\u60C5\u9875\u91CC\u7684\u5207\u6362\u6309\u94AE\u53EA\u5F71\u54CD\u5F53\u6B21\u3002"));
-    const layoutBlock = block2("\u300CAI \u6BCF\u6B21\u6539\u52A8\u300D\u5E03\u5C40");
+    const layoutBlock = block2("\u5206\u680F\u5E03\u5C40\uFF08AI \u6BCF\u6B21\u6539\u52A8 / \u5DE5\u4F5C\u526F\u672C\uFF09");
     segRow(layoutBlock, [
       { label: "\u8BE6\u60C5\u5728\u53F3", on: editsLayout === "side", onClick: () => {
         editsLayout = "side";
@@ -18881,6 +19214,7 @@ ${GUEST_UI_LOOK_CSS}`;
     } else if (activeView === "wc") {
       if (wcDir && sessionId) {
         wcParsed.clear();
+        wcErrors.clear();
         await scanWcSession();
       }
     } else if (activeView === "file" && fileSelPath) {
@@ -19468,8 +19802,9 @@ ${GUEST_UI_LOOK_CSS}`;
     const wBody = h("div", { class: "svc-body" });
     wcLeft = h("div", { class: "svc-left" });
     wcRight = h("div", { class: "svc-right" });
+    wcSplitterEl = makeSplitter(wBody, () => editsLayout);
     wBody.appendChild(wcLeft);
-    wBody.appendChild(makeSplitter(wBody));
+    wBody.appendChild(wcSplitterEl);
     wBody.appendChild(wcRight);
     wcWrap.appendChild(wBody);
     fileWrap = h("div", { class: "svc-page", style: "display:none" });
@@ -19507,7 +19842,7 @@ ${GUEST_UI_LOOK_CSS}`;
     wcWrap.style.display = view === "wc" ? "" : "none";
     fileWrap.style.display = view === "file" ? "" : "none";
     settingsWrap.style.display = view === "settings" ? "" : "none";
-    if (editsLayoutSeg) editsLayoutSeg.style.display = view === "edits" ? "" : "none";
+    if (editsLayoutSeg) editsLayoutSeg.style.display = view === "edits" || view === "wc" ? "" : "none";
     if (view === "settings") buildSettingsInto(settingsBody);
     else if (view === "edits") {
       paintEditsLeft();

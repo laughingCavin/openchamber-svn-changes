@@ -488,21 +488,19 @@ function renderMdPreview(container: HTMLElement, file: File) {
 // ---------- resizable left/right splitter ----------
 let leftWidth = 440; // px, persisted through the service (/pref)
 const LEFT_MIN = 220;
-// 「AI 每次改动」页签布局：side=左右分栏 / bottom=详情在底部（左列表在上），
-// 模式与 bottom 高度均持久化；工作副本/文件查看两页签固定左右分栏
+// 变更详情布局（AI 每次改动 + 工作副本共用）：side=左右分栏 / bottom=详情在底部（左列表在上），
+// 模式与 bottom 高度均持久化；文件查看页签固定左右分栏
 let editsLayout: "side" | "bottom" = "side";
 const BOTTOM_MIN = 160;
 let editsBottomH = 340;
 let editsLayoutSeg: HTMLElement | null = null;
 let editsSplitterEl: HTMLElement | null = null;
+let wcSplitterEl: HTMLElement | null = null;
 
-function applyWidths() {
-  wcLeft.style.width = leftWidth + "px";
-  fileLeft.style.width = leftWidth + "px";
-  const eBody = editsLeft.parentElement as HTMLElement | null;
-  if (eBody) eBody.classList.toggle("svc-body-vert", editsLayout === "bottom");
+function applyPaneLayout(leftEl: HTMLElement, sp: HTMLElement | null) {
+  const bodyEl = leftEl.parentElement as HTMLElement | null;
+  if (bodyEl) bodyEl.classList.toggle("svc-body-vert", editsLayout === "bottom");
   // 分隔条直接持引用 + 内联样式钉死尺寸（横向模式基础样式无高度，类切换一旦失效即 0 高隐形不可交互）
-  const sp = editsSplitterEl;
   if (sp) {
     sp.classList.toggle("svc-splitter-h", editsLayout === "bottom");
     if (editsLayout === "bottom") {
@@ -516,12 +514,18 @@ function applyWidths() {
     }
   }
   if (editsLayout === "side") {
-    editsLeft.style.width = leftWidth + "px";
-    editsLeft.style.height = "";
+    leftEl.style.width = leftWidth + "px";
+    leftEl.style.height = "";
   } else {
-    editsLeft.style.width = "";
-    editsLeft.style.height = editsBottomH + "px";
+    leftEl.style.width = "";
+    leftEl.style.height = editsBottomH + "px";
   }
+}
+
+function applyWidths() {
+  fileLeft.style.width = leftWidth + "px";
+  applyPaneLayout(editsLeft, editsSplitterEl);
+  applyPaneLayout(wcLeft, wcSplitterEl);
   if (editsLayoutSeg) {
     for (const btn of Array.from(editsLayoutSeg.children) as HTMLElement[]) {
       btn.classList.toggle("svc-on", btn.dataset.mode === editsLayout);
@@ -946,6 +950,8 @@ type EditViewState = {
   rightScroll: number;
   wcSelected: string | null;      // 工作副本页签选中的文件
   wcFilter: string;
+  wcGroupBy: "type" | "dir" | "tree";
+  wcTypeFilter: "all" | "modified" | "added" | "deleted" | "replaced" | "conflicted";
   wcActiveFile: number;
   wcLeftScroll: number;
 };
@@ -979,8 +985,12 @@ let wcScanSeq = 0; // 工作副本扫描专用序号
 let wcDiffSeq = 0; // 单文件 diff 专用序号（与扫描分离，互不判过期）
 let wcSelected: string | null = null; // path
 let wcFilter = "";
+let wcGroupBy: "type" | "dir" | "tree" = "type";
+let wcTypeFilter: "all" | "modified" | "added" | "deleted" | "replaced" | "conflicted" = "all";
 let wcActiveFile = 0;
 const wcParsed = new Map<string, File[]>();
+const wcErrors = new Map<string, string>();
+const wcTreeCollapsed = new Map<string, boolean>();
 let wcDiffLoading = false;
 
 function relTo(p: string, base: string | null): string {
@@ -1135,16 +1145,61 @@ function rightPanel(right: HTMLElement): { head: HTMLElement; body: HTMLElement 
   right.appendChild(head); right.appendChild(body);
   return { head, body };
 }
+// 复制图标（工作副本路径清单一键复制）
+function copyIcon(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("width", "13"); svg.setAttribute("height", "13");
+  svg.setAttribute("fill", "none"); svg.setAttribute("stroke", "currentColor"); svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round"); svg.setAttribute("stroke-linejoin", "round");
+  const rect = document.createElementNS(ns, "rect");
+  rect.setAttribute("x", "9"); rect.setAttribute("y", "9"); rect.setAttribute("width", "13"); rect.setAttribute("height", "13"); rect.setAttribute("rx", "2");
+  const p = document.createElementNS(ns, "path");
+  p.setAttribute("d", "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1");
+  svg.appendChild(rect); svg.appendChild(p);
+  return svg;
+}
+// 文件夹线框图标（目录树节点用）
+function folderIcon(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("width", "13"); svg.setAttribute("height", "13");
+  svg.setAttribute("fill", "none"); svg.setAttribute("stroke", "currentColor"); svg.setAttribute("stroke-width", "1.9");
+  svg.setAttribute("stroke-linecap", "round"); svg.setAttribute("stroke-linejoin", "round");
+  const p = document.createElementNS(ns, "path");
+  p.setAttribute("d", "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z");
+  svg.appendChild(p);
+  return svg;
+}
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch { return false; }
+}
+
 // 分组折叠：组头可点击展开/收起（历史组一击可达，不必长滚动）。
-// 默认首组无条件展开（最新内容直接可见），其余收起；用户点过的组记住显式状态
+// 默认首组无条件展开（最新内容直接可见），其余收起；defaultExpandAll=true 时未手动点过的组默认全展；用户点过的组记住显式状态
 const groupCollapsedState = new Map<string, boolean>();
-function groupedCards(container: HTMLElement, scope: string, groups: Array<{ key: string; title: string; cards: HTMLElement[]; badge?: HTMLElement | null }>, onToggle: () => void, expandAll = false) {
+function groupedCards(container: HTMLElement, scope: string, groups: Array<{ key: string; title: string; cards: HTMLElement[]; badge?: HTMLElement | null }>, onToggle: () => void, expandAll = false, defaultExpandAll = false) {
   let first = true;
   for (const g of groups) {
     if (g.cards.length === 0) continue;
     const k = scope + ":" + g.key;
-    // 搜索时强制展开全部命中组（匹配项不能藏在折叠组里）；否则按记忆状态，默认首组展开
-    const collapsed = expandAll ? false : (groupCollapsedState.get(k) ?? !first);
+    // 搜索时强制展开全部命中组（匹配项不能藏在折叠组里）；否则按记忆状态，无记忆时按 defaultExpandAll / 首组展开
+    const collapsed = expandAll ? false : (groupCollapsedState.get(k) ?? (defaultExpandAll ? false : !first));
     container.appendChild(h("div", { class: "svc-dayhead svc-dayhead-tgl", role: "button", title: collapsed ? "展开这一组" : "收起这一组", onClick: () => { groupCollapsedState.set(k, !collapsed); onToggle(); } },
       h("span", { class: "svc-chev" + (collapsed ? " svc-chev-off" : "") }, "▾"),
       h("span", { class: "svc-dayhead-title" }, g.title),
@@ -1373,6 +1428,8 @@ function saveEditsViewState(sid: string | null) {
     rightScroll: detail ? detail.scrollTop : 0,
     wcSelected,
     wcFilter,
+    wcGroupBy,
+    wcTypeFilter,
     wcActiveFile,
     wcLeftScroll: wcBodyEl ? wcBodyEl.scrollTop : 0,
   };
@@ -1399,6 +1456,8 @@ function applyEditsViewState(sid: string | null): "edits" | "wc" | "file" {
   pendingRightScroll = st ? st.rightScroll : null;
   wcSelected = st?.wcSelected ?? null;
   wcFilter = st?.wcFilter ?? "";
+  wcGroupBy = st?.wcGroupBy ?? "type";
+  wcTypeFilter = st?.wcTypeFilter ?? "all";
   wcActiveFile = st?.wcActiveFile ?? 0;
   pendingWcLeftScroll = st ? st.wcLeftScroll : null;
   return view;
@@ -2044,7 +2103,7 @@ function paintEditsFileRight() {
 }
 
 // ---------- wc view ----------
-function resetWcData() { wcState = "idle"; wcEntries = null; wcError = null; wcSelected = null; wcScanSeq++; wcDiffSeq++; wcParsed.clear(); wcDiffLoading = false; }
+function resetWcData() { wcState = "idle"; wcEntries = null; wcError = null; wcSelected = null; wcScanSeq++; wcDiffSeq++; wcParsed.clear(); wcErrors.clear(); wcDiffLoading = false; }
 
 // 会话改动模式：只扫描本会话（含子代理）改过且位于工程内的文件——
 // 目标清单来自 journal，svn status --targets 定点查询，免全树扫描。
@@ -2086,13 +2145,35 @@ async function scanWcSession() {
     else {
       wcError = null; wcEntries = r.entries ?? []; wcTruncated = !!r.truncated;
       paintWcLeft();
-      // 会话恢复的选中文件：扫描完成后自动拉取其 diff
-      if (want) openWcFileDiff(want);
+      // 恢复会话或动作入口在扫描期间选中的文件：扫描拿到真实 svn 状态后补拉 diff（支持 unversioned 直出）
+      const reopen = wcSelected ?? want;
+      if (reopen && !wcParsed.has(reopen)) openWcFileDiff(reopen);
     }
   }, (e) => {
     if (seq !== wcScanSeq) return;
     wcState = "ready"; wcError = String((e as Error)?.message ?? e); dbg("wc-scan-error", { error: wcError });
     paintWcLeft();
+  });
+}
+
+const WC_KIND_LABEL: Record<string, string> = { modified: "修改", added: "新增", deleted: "删除", replaced: "替换", conflicted: "冲突" };
+function normWcKind(item: string): "modified" | "added" | "deleted" | "replaced" | "conflicted" {
+  if (item === "unversioned") return "added";
+  if (item === "missing") return "deleted";
+  if (item === "modified" || item === "added" || item === "deleted" || item === "replaced" || item === "conflicted") return item;
+  return "modified";
+}
+function wcFilteredEntries(): Array<{ path: string; item: string }> {
+  const all = wcEntries ?? [];
+  const q = wcFilter.trim().replace(/\\/g, "/").toLowerCase();
+  return all.filter((en) => {
+    if (wcTypeFilter !== "all" && normWcKind(en.item) !== wcTypeFilter) return false;
+    if (q) {
+      const rel = relTo(en.path, wcDir).replace(/\\/g, "/").toLowerCase();
+      const full = en.path.replace(/\\/g, "/").toLowerCase();
+      if (!rel.includes(q) && !full.includes(q)) return false;
+    }
+    return true;
   });
 }
 
@@ -2109,8 +2190,124 @@ function paintWcLeft() {
     return;
   }
   head.appendChild(searchBox(wcFilter, "搜索文件…", (v) => { wcFilter = v; paintWcBody(); }));
-  head.appendChild(h("span", { class: "svc-pos", title: "改动数" }, String(wcEntries.length)));
+  head.appendChild(h("span", { class: "svc-pos", title: "改动数", "data-wc-count": "1" }, String(wcEntries.length)));
+  // 一键复制当前筛选清单的相对路径（每行一条，方便贴进 svn targets 或任务单）
+  const copyBtn = h("button", { class: "svc-btn svc-openbtn svc-actbtn", type: "button", "data-wc-copy": "1", title: "复制当前列表的相对路径清单", onClick: () => {
+    const list = wcFilteredEntries();
+    if (list.length === 0) return;
+    const text = list.map((en) => relTo(en.path, wcDir).replace(/\\/g, "/")).join("\n");
+    void copyTextToClipboard(text).then((ok) => {
+      if (ok) {
+        copyBtn.textContent = "✓";
+        setTimeout(() => { clear(copyBtn); copyBtn.appendChild(copyIcon()); }, 1200);
+        void host.toast({ kind: "success", message: `已复制 ${list.length} 条文件路径` });
+      } else {
+        void host.toast({ kind: "error", message: "复制失败（剪贴板不可用）" });
+      }
+    });
+  } }, copyIcon());
+  head.appendChild(copyBtn);
+  // 分组维度（按类型 / 按目录 / 目录树）+ 状态筛选 chip
+  const bar = h("div", { style: "flex:1 1 100%;display:flex;gap:4px;flex-wrap:wrap;align-items:center;min-width:0" });
+  const refilter = (apply: () => void) => { apply(); paintWcLeft(); };
+  seg(bar, [
+    { label: "按类型", on: wcGroupBy === "type", onClick: () => refilter(() => { wcGroupBy = "type"; }) },
+    { label: "按目录", on: wcGroupBy === "dir", onClick: () => refilter(() => { wcGroupBy = "dir"; }) },
+    { label: "目录树", on: wcGroupBy === "tree", onClick: () => refilter(() => { wcGroupBy = "tree"; }) },
+  ]);
+  const presentKinds = new Set(wcEntries.map((en) => normWcKind(en.item)));
+  const filterItems: Array<{ label: string; on: boolean; onClick: () => void }> = [
+    { label: "全部", on: wcTypeFilter === "all", onClick: () => refilter(() => { wcTypeFilter = "all"; }) },
+    { label: "修改", on: wcTypeFilter === "modified", onClick: () => refilter(() => { wcTypeFilter = "modified"; }) },
+    { label: "新增", on: wcTypeFilter === "added", onClick: () => refilter(() => { wcTypeFilter = "added"; }) },
+    { label: "删除", on: wcTypeFilter === "deleted", onClick: () => refilter(() => { wcTypeFilter = "deleted"; }) },
+  ];
+  if (presentKinds.has("replaced") || wcTypeFilter === "replaced") {
+    filterItems.push({ label: "替换", on: wcTypeFilter === "replaced", onClick: () => refilter(() => { wcTypeFilter = "replaced"; }) });
+  }
+  if (presentKinds.has("conflicted") || wcTypeFilter === "conflicted") {
+    filterItems.push({ label: "冲突", on: wcTypeFilter === "conflicted", onClick: () => refilter(() => { wcTypeFilter = "conflicted"; }) });
+  }
+  seg(bar, filterItems);
+  head.appendChild(bar);
   paintWcBody();
+}
+
+type WcTreeNode = {
+  name: string;
+  fullPath: string;
+  dirs: Map<string, WcTreeNode>;
+  files: Array<{ en: { path: string; item: string }; name: string; kind: string }>;
+  count: number;
+};
+
+// 构造紧凑目录树：单链空目录自动压缩为一行（如 src/main/java），贴合 IDEA / TortoiseSVN 变更树习惯
+function renderWcTree(body: HTMLElement, shown: Array<{ path: string; item: string }>, forceExpand: boolean, defaultExpandAll: boolean) {
+  const rootNode: WcTreeNode = { name: "", fullPath: "", dirs: new Map(), files: [], count: 0 };
+  for (const en of shown) {
+    const rel = relTo(en.path, wcDir).replace(/\\/g, "/").replace(/^\/+/, "");
+    const parts = rel.split("/").filter(Boolean);
+    const fileName = parts.pop() || rel;
+    let cur = rootNode;
+    let acc = "";
+    for (const segName of parts) {
+      acc = acc ? `${acc}/${segName}` : segName;
+      let next = cur.dirs.get(segName);
+      if (!next) { next = { name: segName, fullPath: acc, dirs: new Map(), files: [], count: 0 }; cur.dirs.set(segName, next); }
+      cur = next;
+    }
+    cur.files.push({ en, name: fileName, kind: normWcKind(en.item) });
+  }
+  // 单链空目录压缩 + 递归统计各节点文件总数
+  const compactAndCount = (node: WcTreeNode, isRoot: boolean): number => {
+    if (!isRoot) {
+      while (node.files.length === 0 && node.dirs.size === 1) {
+        const only = node.dirs.values().next().value as WcTreeNode;
+        node.name = `${node.name}/${only.name}`;
+        node.fullPath = only.fullPath;
+        node.dirs = only.dirs;
+        node.files = only.files;
+      }
+    }
+    let total = node.files.length;
+    for (const child of node.dirs.values()) total += compactAndCount(child, false);
+    node.count = total;
+    return total;
+  };
+  compactAndCount(rootNode, true);
+
+  const renderFileRow = (item: { en: { path: string; item: string }; name: string; kind: string }, depth: number) => {
+    const b = statusBadge(item.kind);
+    const k = wcEntries!.indexOf(item.en);
+    const pad = 9 + depth * 14;
+    const label = WC_KIND_LABEL[item.kind] ?? item.kind;
+    const tip = item.en.item === "unversioned" ? `${item.en.path} · 未受控新增` : `${item.en.path} · ${label}`;
+    body.appendChild(h("button", { class: "svc-card" + (wcSelected === item.en.path ? " svc-on" : ""), type: "button", style: `padding-left:${pad}px`, "data-k": String(k), title: tip, onClick: () => openWcFileDiff(item.en.path) },
+      h("div", { class: "svc-card-meta" },
+        h("span", { class: "svc-act svc-act-" + b.cls }, b.letter),
+        h("span", { class: "svc-card-path" }, item.name))));
+  };
+
+  let firstTopDir = true;
+  const walk = (node: WcTreeNode, depth: number) => {
+    const sortedDirs = Array.from(node.dirs.values()).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+    for (const d of sortedDirs) {
+      // 文件数 ≤30 时默认全展；超出时顶层首组展开、其余默认收起；搜索态强制全展
+      const defaultCollapsed = defaultExpandAll ? false : (depth === 0 ? !firstTopDir : true);
+      if (depth === 0) firstTopDir = false;
+      const collapsed = forceExpand ? false : (wcTreeCollapsed.get(d.fullPath) ?? defaultCollapsed);
+      const pad = 6 + depth * 14;
+      body.appendChild(h("button", { class: "svc-tree-dir", type: "button", style: `padding-left:${pad}px`, title: `${d.fullPath}（${d.count} 个文件）`, onClick: () => { if (forceExpand) return; wcTreeCollapsed.set(d.fullPath, !collapsed); paintWcBody(); } },
+        h("span", { class: "svc-chev" + (collapsed ? " svc-chev-off" : "") }, "▾"),
+        folderIcon(),
+        h("span", { class: "svc-tree-name" }, d.name),
+        h("span", { class: "svc-dayhead-cnt" }, String(d.count))));
+      if (!collapsed) walk(d, depth + 1);
+    }
+    const sortedFiles = [...node.files].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+    for (const f of sortedFiles) renderFileRow(f, depth);
+  };
+  walk(rootNode, 0);
 }
 
 // 搜索输入时只重绘列表主体：搜索框留在头部不重建，避免每次按键丢失输入焦点。
@@ -2121,28 +2318,63 @@ function paintWcBody() {
   clear(body);
   // 与 BASE 对比的状态呈现：不在 BASE 里=新增（unversioned 归并），BASE 有但本地没有=删除（missing 归并）
   const all = wcEntries!;
-  const q = wcFilter.trim().toLowerCase();
-  const shown = q ? all.filter((en) => en.path.toLowerCase().includes(q)) : all;
+  const shown = wcFilteredEntries();
+  const filtered = !!wcFilter.trim() || wcTypeFilter !== "all";
+  const cnt = wcLeft.querySelector("[data-wc-count]") as HTMLElement | null;
+  if (cnt) cnt.textContent = filtered ? `${shown.length}/${all.length}` : String(all.length);
+  const copyBtn = wcLeft.querySelector("[data-wc-copy]") as HTMLButtonElement | null;
+  if (copyBtn) copyBtn.disabled = shown.length === 0;
   if (shown.length === 0) { body.appendChild(h("div", { class: "svc-empty" }, all.length === 0 ? "本会话没有待关注的改动（文件与 BASE 一致）" : "没有匹配的文件")); return; }
   if (wcTruncated) body.appendChild(h("div", { class: "svc-note" }, "改动过多，仅显示前 500 条。"));
-  const normItem = (item: string) => (item === "unversioned" ? "added" : item === "missing" ? "deleted" : item);
-  const order = ["modified", "added", "deleted", "replaced", "conflicted"];
-  const groups: Array<{ key: string; title: string; cards: HTMLElement[] }> = [];
-  const labelOf: Record<string, string> = { modified: "修改", added: "新增", deleted: "删除", replaced: "替换", conflicted: "冲突" };
-  for (const item of order) {
-    const cards: HTMLElement[] = [];
+  const forceExpand = !!wcFilter.trim();
+  const defaultExpandAll = shown.length <= 30;
+  if (wcGroupBy === "tree") {
+    renderWcTree(body, shown, forceExpand, defaultExpandAll);
+  } else if (wcGroupBy === "dir") {
+    const byDir = new Map<string, Array<{ path: string; item: string }>>();
     for (const en of shown) {
-      const kind = normItem(en.item);
-      if (kind !== item) continue;
-      const b = statusBadge(kind);
-      const sp = splitPath(relTo(en.path, wcDir));
-      const k = wcEntries!.indexOf(en);
-      cards.push(h("button", { class: "svc-card" + (wcSelected === en.path ? " svc-on" : ""), type: "button", "data-k": String(k), title: `${en.path} · ${labelOf[item] ?? kind}`, onClick: () => openWcFileDiff(en.path) },
-        h("div", { class: "svc-card-meta" }, h("span", { class: "svc-act svc-act-" + b.cls }, b.letter), h("span", { class: "svc-card-path" }, sp.name), h("span", { class: "svc-dir", title: sp.parent }, sp.parent))));
+      const rel = relTo(en.path, wcDir).replace(/\\/g, "/");
+      const slash = rel.lastIndexOf("/");
+      const dk = slash >= 0 ? rel.slice(0, slash) : "(根目录)";
+      let arr = byDir.get(dk);
+      if (!arr) { arr = []; byDir.set(dk, arr); }
+      arr.push(en);
     }
-    if (cards.length) groups.push({ key: item, title: labelOf[item], cards });
+    const dirKeys = Array.from(byDir.keys()).sort((a, b) => (a === "(根目录)" ? -1 : b === "(根目录)" ? 1 : a.localeCompare(b, undefined, { sensitivity: "base" })));
+    const groups: Array<{ key: string; title: string; cards: HTMLElement[] }> = [];
+    for (const dk of dirKeys) {
+      const list = byDir.get(dk)!.slice().sort((a, b) => splitPath(a.path).name.localeCompare(splitPath(b.path).name, undefined, { sensitivity: "base" }));
+      const cards = list.map((en) => {
+        const kind = normWcKind(en.item);
+        const b = statusBadge(kind);
+        const sp = splitPath(relTo(en.path, wcDir));
+        const k = wcEntries!.indexOf(en);
+        const tip = en.item === "unversioned" ? `${en.path} · 未受控新增` : `${en.path} · ${WC_KIND_LABEL[kind] ?? kind}`;
+        return h("button", { class: "svc-card" + (wcSelected === en.path ? " svc-on" : ""), type: "button", "data-k": String(k), title: tip, onClick: () => openWcFileDiff(en.path) },
+          h("div", { class: "svc-card-meta" }, h("span", { class: "svc-act svc-act-" + b.cls }, b.letter), h("span", { class: "svc-card-path" }, sp.name)));
+      });
+      groups.push({ key: dk, title: dk, cards });
+    }
+    groupedCards(body, "wc-dir", groups, paintWcBody, forceExpand, defaultExpandAll);
+  } else {
+    const order = ["modified", "added", "deleted", "replaced", "conflicted"];
+    const groups: Array<{ key: string; title: string; cards: HTMLElement[] }> = [];
+    for (const item of order) {
+      const cards: HTMLElement[] = [];
+      for (const en of shown) {
+        const kind = normWcKind(en.item);
+        if (kind !== item) continue;
+        const b = statusBadge(kind);
+        const sp = splitPath(relTo(en.path, wcDir));
+        const k = wcEntries!.indexOf(en);
+        const tip = en.item === "unversioned" ? `${en.path} · 未受控新增` : `${en.path} · ${WC_KIND_LABEL[item] ?? kind}`;
+        cards.push(h("button", { class: "svc-card" + (wcSelected === en.path ? " svc-on" : ""), type: "button", "data-k": String(k), title: tip, onClick: () => openWcFileDiff(en.path) },
+          h("div", { class: "svc-card-meta" }, h("span", { class: "svc-act svc-act-" + b.cls }, b.letter), h("span", { class: "svc-card-path" }, sp.name), h("span", { class: "svc-dir", title: sp.parent }, sp.parent))));
+      }
+      if (cards.length) groups.push({ key: item, title: WC_KIND_LABEL[item], cards });
+    }
+    groupedCards(body, "wc", groups, paintWcBody, forceExpand, defaultExpandAll);
   }
-  groupedCards(body, "wc", groups, paintWcBody, !!wcFilter.trim());
   if (pendingWcLeftScroll != null) {
     const t = pendingWcLeftScroll;
     pendingWcLeftScroll = null;
@@ -2152,28 +2384,80 @@ function paintWcBody() {
   }
 }
 
-function openWcFileDiff(path: string) {
-  if (!wcDir) return;
-  selectWc(path);
-  const cached = wcParsed.get(path);
-  if (cached) { paintWcRight(); return; }
-  const seq = ++wcDiffSeq;
-  wcDiffLoading = true;
-  paintWcRight();
-  void svc<{ diff?: string; truncated?: boolean; error?: string }>("/svn-diff", { directory: wcDir, path }).then((r) => {
+// 用磁盘文件原文拼成全新增 diff（供 unversioned 未受控新增文件或空 diff 新增文件展示）
+function loadWcAddedAsDiff(path: string, seq: number, label: string) {
+  const abs = resolvePath(path, wcDir);
+  if (!abs) {
+    wcDiffLoading = false;
+    wcErrors.delete(path);
+    wcParsed.set(path, [{ path, kind: "raw", hunks: [], raw: ["（无法解析该新增文件的本地路径）"] }]);
+    paintWcRight();
+    return;
+  }
+  void svc<{ text?: string; binary?: boolean; truncated?: boolean; error?: string }>("/read", { path: abs }).then((r) => {
     if (seq !== wcDiffSeq || wcSelected !== path) return;
     wcDiffLoading = false;
-    if (r.error) { wcParsed.set(path, []); (wcRight as any)._err = r.error; }
+    if (r.error) { wcParsed.delete(path); wcErrors.set(path, String(r.error)); }
+    else if (r.binary) { wcErrors.delete(path); wcParsed.set(path, [{ path, kind: "binary", hunks: [] }]); }
     else {
-      const text = (r.diff ?? "").length ? (r.diff as string) : "";
-      const files = text ? parseUnifiedDiff(text) : [];
-      if (files.length === 0) files.push({ path, kind: "raw", hunks: [], raw: ["（该文件相对 BASE 无文本差异——可能只改了属性或尚未保存）"] });
-      wcParsed.set(path, files);
+      wcErrors.delete(path);
+      const text = r.text ?? "";
+      const allLines = text.replace(/\r\n/g, "\n").split("\n");
+      // 与 parseUnifiedDiff 保持同等的 3000 行上限，防大文件逐行高亮阻塞界面
+      const LINE_CAP = 3000;
+      const lines = allLines.length > LINE_CAP ? allLines.slice(0, LINE_CAP) : allLines;
+      const clipped = r.truncated || allLines.length > LINE_CAP;
+      const suffix = clipped ? `${label}，仅展示前 ${lines.length} 行` : label;
+      wcParsed.set(path, [{
+        path, kind: "text",
+        hunks: [{ header: `@@ -0,0 +1,${lines.length} @@ (${suffix})`, oldStart: 0, oldCount: 0, newStart: 1, newCount: lines.length, lines: lines.map((s) => ({ t: "+", s })) }],
+      }]);
     }
     paintWcRight();
   }, (e) => {
-    if (seq !== wcDiffSeq) return;
-    wcDiffLoading = false; wcParsed.set(path, []); (wcRight as any)._err = String((e as Error)?.message ?? e);
+    if (seq !== wcDiffSeq || wcSelected !== path) return;
+    wcDiffLoading = false; wcParsed.delete(path); wcErrors.set(path, String((e as Error)?.message ?? e));
+    paintWcRight();
+  });
+}
+
+function openWcFileDiff(path: string) {
+  if (!wcDir) return;
+  selectWc(path);
+  // 先递增序号并复位 loading：防未缓存文件 A 请求在途时切到已缓存文件 B，导致 wcDiffLoading 永久卡 true（五审 BUG-1）
+  const seq = ++wcDiffSeq;
+  const cached = wcParsed.get(path);
+  if (cached) { wcDiffLoading = false; paintWcRight(); return; }
+  wcDiffLoading = true;
+  paintWcRight();
+  const entry = wcEntries?.find((en) => en.path === path);
+  // 未受控新增（unversioned）文件 svn diff 恒为空，直接走 /read 按全新增 diff 展示
+  if (entry?.item === "unversioned") {
+    loadWcAddedAsDiff(path, seq, "未受控新增文件");
+    return;
+  }
+  void svc<{ diff?: string; truncated?: boolean; error?: string }>("/svn-diff", { directory: wcDir, path }).then((r) => {
+    if (seq !== wcDiffSeq || wcSelected !== path) return;
+    if (r.error) { wcDiffLoading = false; wcParsed.delete(path); wcErrors.set(path, String(r.error)); paintWcRight(); return; }
+    wcErrors.delete(path);
+    const text = (r.diff ?? "").length ? (r.diff as string) : "";
+    const files = text ? parseUnifiedDiff(text) : [];
+    if (files.length === 0 && entry?.item === "added") {
+      loadWcAddedAsDiff(path, seq, "新增文件");
+      return;
+    }
+    wcDiffLoading = false;
+    // 动作入口在 wcEntries 尚未就绪前触发的空 diff 不写入永久缓存，待扫描完成按真实状态自动补拉（五审 RISK-1）
+    if (files.length === 0 && !entry && wcState !== "ready") {
+      paintWcRight();
+      return;
+    }
+    if (files.length === 0) files.push({ path, kind: "raw", hunks: [], raw: ["（该文件相对 BASE 无文本差异——可能只改了属性或尚未保存）"] });
+    wcParsed.set(path, files);
+    paintWcRight();
+  }, (e) => {
+    if (seq !== wcDiffSeq || wcSelected !== path) return;
+    wcDiffLoading = false; wcParsed.delete(path); wcErrors.set(path, String((e as Error)?.message ?? e));
     paintWcRight();
   });
 }
@@ -2182,15 +2466,16 @@ function paintWcRight() {
   if (!wcSelected || wcDiffLoading) {
     detailNav = null;
     const { body } = rightPanel(wcRight);
-    body.appendChild(h("div", { class: "svc-empty" }, wcSelected ? "svn diff…" : "扫描后在左侧选择一个文件，这里显示它工作副本 vs BASE 的 diff"));
+    body.appendChild(h("div", { class: "svc-empty" }, wcSelected ? "svn diff…" : (editsLayout === "bottom" || document.body.classList.contains("svc-narrow") ? "扫描后在上方选择一个文件，这里显示它工作副本 vs BASE 的 diff" : "扫描后在左侧选择一个文件，这里显示它工作副本 vs BASE 的 diff")));
     return;
   }
   const files = wcParsed.get(wcSelected) ?? [];
+  const err = wcErrors.get(wcSelected);
   paintDetail(wcRight, {
     title: `${relTo(wcSelected, wcDir)} · 工作副本 vs BASE`, files, activeFile: wcActiveFile,
     split: prefs.split, wrap: prefs.wrap,
     absPathOf: (f) => resolvePath(f.path, wcDir),
-    note: (wcRight as any)._err ? ("svn diff 失败：" + (wcRight as any)._err) : "该文件没有可显示的文本差异。",
+    note: err ? ("读取差异失败：" + err) : "该文件没有可显示的文本差异。",
   }, () => paintWcRight(), (idx) => { wcActiveFile = idx; fullNav.idx = -1; fullNav.autoJumped = false; paintWcRight(); });
 }
 
@@ -2323,7 +2608,7 @@ function buildSettingsInto(host: HTMLElement) {
   diffBlock.appendChild(h("div", { class: "svc-set-hint" }, "默认值对新打开的详情生效；详情页里的切换按钮只影响当次。"));
 
   // —— 布局 ——
-  const layoutBlock = block("「AI 每次改动」布局");
+  const layoutBlock = block("分栏布局（AI 每次改动 / 工作副本）");
   segRow(layoutBlock, [
     { label: "详情在右", on: editsLayout === "side", onClick: () => { editsLayout = "side"; saveEditsLayoutPref(); applyWidths(); rebuild(); } },
     { label: "详情在下", on: editsLayout === "bottom", onClick: () => { editsLayout = "bottom"; saveEditsLayoutPref(); applyWidths(); rebuild(); } },
@@ -2365,7 +2650,7 @@ async function doRefreshActiveView() {
     await loadEdits();
     if (hadBodyErr) paintEditsRight();
   }
-  else if (activeView === "wc") { if (wcDir && sessionId) { wcParsed.clear(); await scanWcSession(); } }
+  else if (activeView === "wc") { if (wcDir && sessionId) { wcParsed.clear(); wcErrors.clear(); await scanWcSession(); } }
   else if (activeView === "file" && fileSelPath) { fileContentCache.delete(fileSelPath); selectFileView(fileSelPath); await Promise.resolve(); }
 }
 // 缓存上限：超出时淘汰最旧的键（Map 迭代按插入序）
@@ -2818,7 +3103,7 @@ function buildChrome() {
   const tabsEl = h("div", { class: "svc-header-tabs" });
   header.appendChild(tabsEl);
   header.appendChild(h("span", { class: "svc-header-info", title: SCOPE_TEXT }, infoIcon()));
-  // 「AI 每次改动」页签专用：详情位置切换（左右分栏 / 上下分栏），仅该页签可见
+  // 变更详情布局切换（左右分栏 / 上下分栏），在「AI 每次改动」与「工作副本」页签可见
   editsLayoutSeg = h("div", { class: "svc-seg svc-layoutseg", style: "display:none", role: "group", title: "变更详情显示位置" });
   for (const m of [{ id: "side", label: "详情在右" }, { id: "bottom", label: "详情在下" }] as const) {
     editsLayoutSeg.appendChild(h("button", {
@@ -2847,11 +3132,12 @@ function buildChrome() {
   eBody.appendChild(editsLeft); eBody.appendChild(editsSplitterEl); eBody.appendChild(editsRight);
   editsWrap.appendChild(eBody);
 
-  // wc page: left card | splitter | right card（会话改动自动扫描，无独立顶栏）
+  // wc page: left card | splitter | right card（会话改动自动扫描，与首签共用左右/上下分栏切换）
   wcWrap = h("div", { class: "svc-page", style: "display:none" });
   const wBody = h("div", { class: "svc-body" });
   wcLeft = h("div", { class: "svc-left" }); wcRight = h("div", { class: "svc-right" });
-  wBody.appendChild(wcLeft); wBody.appendChild(makeSplitter(wBody)); wBody.appendChild(wcRight);
+  wcSplitterEl = makeSplitter(wBody, () => editsLayout);
+  wBody.appendChild(wcLeft); wBody.appendChild(wcSplitterEl); wBody.appendChild(wcRight);
   wcWrap.appendChild(wBody);
 
   // file view page: left (search + results) | splitter | right (content)
@@ -2885,7 +3171,7 @@ function showView(view: "edits" | "wc" | "file" | "settings") {
   wcWrap.style.display = view === "wc" ? "" : "none";
   fileWrap.style.display = view === "file" ? "" : "none";
   settingsWrap.style.display = view === "settings" ? "" : "none";
-  if (editsLayoutSeg) editsLayoutSeg.style.display = view === "edits" ? "" : "none";
+  if (editsLayoutSeg) editsLayoutSeg.style.display = (view === "edits" || view === "wc") ? "" : "none";
   if (view === "settings") buildSettingsInto(settingsBody);
   else if (view === "edits") {
     paintEditsLeft(); paintEditsRight();

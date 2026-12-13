@@ -69,6 +69,25 @@
       .svc-md-block { border: 1px solid var(--svc-line); border-radius: 8px; padding: 4px 16px 8px; }
       .svc-md-multi .svc-md-block + .svc-md-block { margin-top: 10px; }
       .svc-md-sep { margin: 6px 0 2px; font-size: 10.5px; color: var(--svc-tert); letter-spacing: .4px; user-select: none; }
+      /* Markdown 预览中的块级红绿 diff 高亮（与源码 diff 共享 --svc-add / --svc-del 配色） */
+      .svc-md .svc-md-add { background: var(--svc-add-bg); box-shadow: inset 3px 0 0 var(--svc-add); border-radius: 4px; padding: 2px 8px 2px 10px; }
+      .svc-md .svc-md-add-inline { display: inline-block; padding: 1px 8px 1px 8px; }
+      .svc-md li.svc-md-add { padding: 2px 8px 2px 6px; margin-left: -6px; }
+      .svc-md tr.svc-md-add { background: transparent; box-shadow: none; padding: 0; }
+      .svc-md tr.svc-md-add > td, .svc-md tr.svc-md-add > th { background: var(--svc-add-bg); }
+      .svc-md tr.svc-md-add > td:first-child, .svc-md tr.svc-md-add > th:first-child { box-shadow: inset 3px 0 0 var(--svc-add); }
+      .svc-md pre.svc-md-add { background: var(--svc-add-bg); border-color: color-mix(in srgb, var(--svc-add) 45%, var(--svc-line)); padding-left: 12px; }
+      .svc-md hr.svc-md-add { border-top: 2px solid var(--svc-add); padding: 0; }
+      .svc-md .svc-md-del { background: var(--svc-del-bg); box-shadow: inset 3px 0 0 var(--svc-del); border-radius: 4px; padding: 3px 8px 3px 10px; margin: 4px 0; opacity: .9; }
+      .svc-md .svc-md-del > :first-child { margin-top: 0; }
+      .svc-md .svc-md-del > :last-child { margin-bottom: 0; }
+      .svc-md .svc-md-del, .svc-md .svc-md-del p, .svc-md .svc-md-del li, .svc-md .svc-md-del td, .svc-md .svc-md-del th { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--svc-del) 55%, transparent); }
+      .svc-md li.svc-md-del-li { list-style: none; }
+      .svc-md ol > li.svc-md-del-li { display: block; }
+      .svc-md li.svc-md-del-li.svc-md-del-haslist { margin-left: -22px; padding-left: 10px; }
+      .svc-md li.svc-md-del-li > ul, .svc-md li.svc-md-del-li > ol { margin: 0; }
+      .svc-md tr.svc-md-del-tr > td { padding: 4px 8px; background: var(--svc-del-bg); box-shadow: inset 3px 0 0 var(--svc-del); }
+      .svc-md tr.svc-md-del-tr .svc-md-del { background: transparent; box-shadow: none; padding: 0; margin: 0; }
       .svc-md-p { margin: 8px 0; line-height: 1.7; }
       .svc-md h1, .svc-md h2, .svc-md h3, .svc-md h4, .svc-md h5, .svc-md h6 { margin: 12px 0 6px; line-height: 1.4; font-weight: 650; }
       .svc-md h1 { font-size: 1.3em; } .svc-md h2 { font-size: 1.2em; } .svc-md h3 { font-size: 1.1em; }
@@ -193,10 +212,13 @@
          scrollbars sit at the visible bottom/right edge of the card */
       .svc-detail { display: flex; flex-direction: column; gap: 10px; flex: 1; min-height: 0; overflow: auto; }
       .svc-detail.svc-fit { min-height: 0; overflow: hidden; }
-      .svc-fileview-body { flex: 1; overflow: auto; min-height: 0; }
-      /* 统一结构下内容区（.svc-detail）是唯一滚动容器：diff 块自身不再截留横向滚动，
-         横/纵滚动条都落在内容区视口边缘（并排视图的左右窗格由 .svc-split-nowrap 各自横滚） */
-      .svc-detail:not(.svc-fit) .svc-fileview-body { overflow: visible; flex: none; max-height: none; }
+      .svc-fileview-body { flex: 1; overflow: auto; min-height: 0; border: 1px solid var(--svc-line); border-radius: 8px; box-sizing: border-box; }
+      /* 统一结构下内容区（.svc-detail）是唯一滚动容器：diff 块自身用圆角边框兜底边界（与预览态 .svc-md-block 对齐），
+         不再截留横向滚动——统一+不换行模式由 max-content 撑宽，横/纵滚动条统一落在内容区视口边缘（并排视图由 .svc-split-nowrap 各自横滚） */
+      .svc-detail:not(.svc-fit) .svc-fileview-body { overflow: hidden; flex: none; max-height: none; }
+      .svc-detail:not(.svc-fit) .svc-fileview-body:not(.svc-wrap):not(.svc-split-nowrap) { width: max-content; min-width: 100%; }
+      .svc-fullbody { flex: none; border: 1px solid var(--svc-line); border-radius: 8px; overflow: hidden; box-sizing: border-box; }
+      .svc-fullbody:not(.svc-wrap) { width: max-content; min-width: 100%; }
 
       /* diff */
       .svc-file { border: none; border-radius: 0; overflow: visible; flex: none; }
@@ -227,6 +249,8 @@
       .svc-popsel-stats { flex: none; color: var(--svc-mut); font-size: 11px; white-space: nowrap; }
       .svc-file-note { padding: 10px 12px; font-size: 11.5px; color: var(--svc-mut); }
       .svc-ctx { padding: 3px 14px; font-size: 11.5px; color: var(--svc-mut); background: var(--svc-bg-2); border-top: 1px solid var(--svc-line-soft); border-bottom: 1px solid var(--svc-line-soft); user-select: none; }
+      .svc-ctx:first-child { border-top: none; }
+      .svc-ctx:last-child { border-bottom: none; }
       .svc-splitrow { display: grid; grid-template-columns: 44px minmax(0,1fr) 44px minmax(0,1fr); }
       .svc-fileview-body:not(.svc-split-nowrap) .svc-splitrow > .svc-code:nth-child(2) { border-right: 1px solid var(--svc-line); }
       /* split + no-wrap: two panes, fixed center gutter, synchronized x-scroll */
@@ -236,8 +260,6 @@
       .svc-pane .svc-splitrow { display: grid; grid-template-columns: 44px minmax(0,1fr); width: max-content; min-width: 100%; }
       .svc-pane .svc-no { position: sticky; left: 0; z-index: 1; }
       .svc-pane .svc-code { overflow: visible; }
-      .svc-detail:not(.svc-fit) .svc-fileview-body.svc-split-nowrap { overflow-x: hidden; }
-      .svc-fileview-body.svc-split-nowrap { overflow-x: hidden; }
       .svc-urow { display: grid; grid-template-columns: 44px minmax(0,1fr); }
       .svc-no { box-sizing: border-box; text-align: right; padding: 0 8px; font-size: 11px; line-height: 1.6; color: var(--svc-mut); background: var(--svc-bg-2); border-right: 1px solid var(--svc-line-soft); user-select: none; font-family: var(--svc-mono); }
       /* 全文 diff 视图：未变更区域的行号淡显，突出变更行 */
@@ -259,8 +281,8 @@
       .svc-code-text { white-space: pre; min-width: 0; flex: 1 1 auto; overflow-wrap: anywhere; }
       .svc-wrap .svc-code-text { white-space: pre-wrap; word-break: break-all; overflow-wrap: anywhere; }
       /* no-wrap mode: rows size to their content so the container scrolls horizontally */
-      .svc-fileview-body:not(.svc-wrap) .svc-splitrow, .svc-fileview-body:not(.svc-wrap) .svc-urow { width: max-content; min-width: 100%; }
-      .svc-fileview-body:not(.svc-wrap) .svc-code { overflow: visible; }
+      .svc-fileview-body:not(.svc-wrap) .svc-splitrow, .svc-fileview-body:not(.svc-wrap) .svc-urow, .svc-fullbody:not(.svc-wrap) .svc-urow { width: max-content; min-width: 100%; }
+      .svc-fileview-body:not(.svc-wrap) .svc-code, .svc-fullbody:not(.svc-wrap) .svc-code { overflow: visible; }
       .svc-code-del { background: var(--svc-del-bg); } .svc-code-add { background: var(--svc-add-bg); }
       .svc-code-pad { background: repeating-linear-gradient(135deg, var(--svc-raised) 0 5px, color-mix(in srgb, var(--svc-fg) 8%, var(--svc-raised)) 5px 6px); }
       .svc-mark { flex: none; width: 14px; user-select: none; text-align: center; }
@@ -272,10 +294,12 @@
       .svc-btn.svc-actbtn:hover:not(:disabled) { border-color: var(--svc-line); background: var(--svc-bg-2); }
       .svc-btn:focus-visible, .svc-card:focus-visible, .svc-chip:focus-visible, .svc-popsel-item:focus-visible { outline: 2px solid var(--svc-accent); outline-offset: 1px; }
       /* ===== 空态结构化：图标 + 标题 + 说明的居中块（替代孤行文字） ===== */
-      .svc-empty-box { max-width: 320px; display: flex; flex-direction: column; align-items: center; gap: 9px; }
+      .svc-empty-box { max-width: 440px; display: flex; flex-direction: column; align-items: center; gap: 9px; }
       .svc-empty-box svg { opacity: .45; }
       .svc-empty-title { font-weight: 600; font-size: 12.5px; word-break: break-all; line-height: 1.5; max-width: 100%; }
       .svc-empty-note { font-size: 11.5px; color: var(--svc-mut); line-height: 1.65; }
+      .svc-empty-files { width: 100%; margin-top: 2px; padding: 6px 10px; border: 1px solid var(--svc-line-soft); border-radius: 6px; background: var(--svc-bg-2); text-align: left; display: flex; flex-direction: column; gap: 3px; box-sizing: border-box; }
+      .svc-empty-file { font-family: var(--svc-mono); font-size: 11.5px; color: var(--svc-del); word-break: break-all; line-height: 1.5; }
       /* ===== 窄栏响应式（body.svc-narrow 由 JS 依缩放校正后的有效宽度驱动，勿用媒体查询——zoom 下媒体查询与实际排版宽度脱节） ===== */
       body.svc-narrow .svc-header { gap: 5px; padding-bottom: 6px; }
       body.svc-narrow .svc-header-info { order: -1; }

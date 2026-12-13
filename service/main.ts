@@ -133,18 +133,176 @@ function parseStatusXml(xml: string): { entries: Array<{ path: string; item: str
 // requested session's file plus those of ALL its descendant subagent sessions
 // (children, grandchildren, ...), so a conversation sees everything its own
 // subagent tree did — and nothing from any other conversation.
-// journal 逐文件解析缓存（mtime+size 键控）：追加写的活动文件才重读，其余全部命中缓存。
-// 这让 /session-edits 在反复切换/轮询时只做 stat 比对，不再每请求全量重读几 MB 的 journal
-const journalFileCache = new Map<string, { mtimeMs: number; size: number; head: { sid: string; parent: string | null } | null; entries: Array<Record<string, unknown>> }>();
+// 两层 journal 缓存（均以 mtime+size 键控）：
+// 1) journalHeadCache：所有历史会话文件的极轻头部（sid/parentId + mtimeMs/size），仅读文件前段，不占内存
+// 2) journalFileCache：仅缓存被真正访问的会话家族的完整解析结果，LRU 上限 24 个文件，避免服务长运行内存无界增长
+type EditBody = { diff: string | null; content: string | null };
+type JournalHead = { sid: string; parent: string | null };
+type JournalHeadEntry = { mtimeMs: number; size: number; head: JournalHead | null };
+type JournalFileEntry = {
+  mtimeMs: number;
+  size: number;
+  head: JournalHead | null;
+  entries: Array<Record<string, unknown>>;
+  metas: Array<Record<string, unknown>>;
+  byKey: Map<string, EditBody>;
+};
+const JOURNAL_FILE_CACHE_MAX = 24;
+const journalHeadCache = new Map<string, JournalHeadEntry>();
+const journalFileCache = new Map<string, JournalFileEntry>();
 
-function readJournalFile(f: string): { head: { sid: string; parent: string | null } | null; entries: Array<Record<string, unknown>> } | null {
+// 计算单条改动的增删行数（口径与前端 parseUnifiedDiff + countChanges + write 整体写入完全一致，
+// 让 /session-edits 元数据直出统计，列表渲染无需拉取或解析全量 diff 正文）
+function summarizeEditStats(e: Record<string, unknown>): { statAdd: number; statDel: number } {
+  let added = 0;
+  let deleted = 0;
+  const diff = typeof e.diff === "string" && e.diff ? e.diff : "";
+  if (diff) {
+    const lines = diff.replace(/\r\n/g, "\n").split("\n");
+    let kind: "none" | "text" | "props" | "binary" = "none";
+    let inHunk = false;
+    let hunkLines = 0;
+    for (const line of lines) {
+      if (/^Index: .+$/.test(line)) { kind = "text"; inHunk = false; hunkLines = 0; continue; }
+      if (/^Property changes on: .+$/.test(line)) { kind = "props"; inHunk = false; hunkLines = 0; continue; }
+      if (kind === "props") continue;
+      if (/^Binary files .* differ$/.test(line) && kind !== "none") { kind = "binary"; inHunk = false; continue; }
+      if (/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line)) {
+        if (kind === "none") kind = "text";
+        if (kind === "text") { inHunk = true; hunkLines = 0; }
+        continue;
+      }
+      if (kind === "text" && inHunk) {
+        if (line.startsWith("\\")) continue;
+        if (line.startsWith("+") || line.startsWith("-") || line.startsWith(" ") || line.length === 0) {
+          if (hunkLines < 3000) {
+            hunkLines++;
+            if (line.startsWith("+")) added++;
+            else if (line.startsWith("-")) deleted++;
+          }
+        }
+      }
+    }
+    return { statAdd: added, statDel: deleted };
+  }
+  const content = typeof e.content === "string" && e.content ? e.content : "";
+  if (content && Array.isArray(e.files) && e.files.length > 0) {
+    const n = content.replace(/\r\n/g, "\n").split("\n").length;
+    return { statAdd: n * e.files.length, statDel: 0 };
+  }
+  return { statAdd: 0, statDel: 0 };
+}
+
+function toEditMeta(e: Record<string, unknown>, key: string): Record<string, unknown> {
+  // 剥离大字段 diff/content 以及前端未使用的 title（工具输出文本），让全量元数据体积最小化
+  const { diff, content, title: _title, ...rest } = e;
+  void _title;
+  const { statAdd, statDel } = summarizeEditStats(e);
+  return {
+    ...rest,
+    key,
+    statAdd,
+    statDel,
+    hasDiff: typeof diff === "string" && diff.length > 0,
+    hasContent: typeof content === "string" && content.length > 0,
+  };
+}
+
+// 从 jsonl 文本前段提取 sessionId / parentId（仅做家族归并，无需全量 JSON.parse 整文件）
+function scanHeadFromLines(text: string): JournalHead | null {
+  let head: JournalHead | null = null;
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const e = JSON.parse(line.replace(/^\uFEFF/, "")) as Record<string, unknown>;
+      if (!head) {
+        const sid = typeof e.sessionId === "string" ? e.sessionId : "";
+        const parent = typeof e.parentId === "string" && e.parentId ? e.parentId : null;
+        head = sid ? { sid, parent } : null;
+      } else if (!head.parent) {
+        const parent = typeof e.parentId === "string" && e.parentId ? e.parentId : null;
+        if (parent) head = { sid: head.sid, parent };
+      }
+      if (head?.parent) break;
+    } catch {}
+  }
+  return head;
+}
+
+function readJournalHead(f: string): JournalHeadEntry | null {
   const full = join(EDIT_STORE, f);
   let st;
-  try { st = statSync(full); } catch { journalFileCache.delete(f); return null; }
-  const cached = journalFileCache.get(f);
+  try { st = statSync(full); } catch { journalHeadCache.delete(f); journalFileCache.delete(f); return null; }
+  const cached = journalHeadCache.get(f);
   if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
-  let head: { sid: string; parent: string | null } | null = null;
+  // 若完整解析缓存已命中同版本，直接复用其 head，零磁盘读
+  const fullCached = journalFileCache.get(f);
+  if (fullCached && fullCached.mtimeMs === st.mtimeMs && fullCached.size === st.size) {
+    const h: JournalHeadEntry = { mtimeMs: st.mtimeMs, size: st.size, head: fullCached.head };
+    journalHeadCache.set(f, h);
+    return h;
+  }
+  let head: JournalHead | null = null;
+  let readOk = false;
+  try {
+    // 先读前 64KB（绝大多数文件首行即可拿到 sid + parentId）；若前 64KB 没解析出任何行才回退全读；
+    // 若拿到 sid 但缺 parentId 且文件 > 64KB，额外 O(1) 探测末尾 64KB 补齐子代理晚出现的 parentId
+    const HEAD_PROBE = 65536;
+    if (st.size <= HEAD_PROBE) {
+      head = scanHeadFromLines(readFileSync(full, "utf8"));
+    } else {
+      const buf = Buffer.alloc(HEAD_PROBE);
+      const fd = openSync(full, "r");
+      let n = 0;
+      let tailText = "";
+      try {
+        n = readSync(fd, buf, 0, HEAD_PROBE, 0);
+        head = scanHeadFromLines(buf.subarray(0, n).toString("utf8"));
+        if (head && !head.parent) {
+          const tailOff = Math.max(0, st.size - HEAD_PROBE);
+          const tn = readSync(fd, buf, 0, HEAD_PROBE, tailOff);
+          tailText = buf.subarray(0, tn).toString("utf8");
+        }
+      } finally { closeSync(fd); }
+      if (!head) {
+        // 仅当首行超大导致前 64KB 没解析出任何有效 JSON 行时，才回退读全文件
+        head = scanHeadFromLines(readFileSync(full, "utf8"));
+      } else if (!head.parent && tailText) {
+        const tailHead = scanHeadFromLines(tailText);
+        if (tailHead?.parent) head = { sid: head.sid, parent: tailHead.parent };
+      }
+    }
+    readOk = true;
+  } catch {}
+  if (!readOk) { journalHeadCache.delete(f); return null; }
+  const v: JournalHeadEntry = { mtimeMs: st.mtimeMs, size: st.size, head };
+  journalHeadCache.set(f, v);
+  return v;
+}
+
+function touchJournalFileCache(f: string, v: JournalFileEntry) {
+  journalFileCache.delete(f);
+  journalFileCache.set(f, v);
+  while (journalFileCache.size > JOURNAL_FILE_CACHE_MAX) {
+    const oldest = journalFileCache.keys().next().value;
+    if (oldest === undefined) break;
+    journalFileCache.delete(oldest);
+  }
+}
+
+function readJournalFile(f: string): JournalFileEntry | null {
+  const full = join(EDIT_STORE, f);
+  let st;
+  try { st = statSync(full); } catch { journalHeadCache.delete(f); journalFileCache.delete(f); return null; }
+  const cached = journalFileCache.get(f);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    touchJournalFileCache(f, cached);
+    return cached;
+  }
+  let head: JournalHead | null = null;
   const entries: Array<Record<string, unknown>> = [];
+  const metas: Array<Record<string, unknown>> = [];
+  const byKey = new Map<string, EditBody>();
   const seenPerFile = new Set<string>();
   let readOk = false;
   try {
@@ -161,31 +319,44 @@ function readJournalFile(f: string): { head: { sid: string; parent: string | nul
           const parent = typeof e.parentId === "string" && e.parentId ? e.parentId : null;
           if (parent) head = { sid: head.sid, parent };
         }
-        // 文件内按 callId 去重（插件可能双装载双写）；跨文件 callId 天然不同
-        const key = typeof e.callId === "string" && e.callId ? `c:${e.callId}` : `r:${entries.length}`;
+        // 文件内按 callId 去重（插件可能双装载双写）；无 callId 的旧记录以 文件名+行序 作为稳定键
+        const key = typeof e.callId === "string" && e.callId ? `c:${e.callId}` : `r:${f}:${entries.length}`;
         if (seenPerFile.has(key)) continue;
         seenPerFile.add(key);
         entries.push(e);
+        metas.push(toEditMeta(e, key));
+        byKey.set(key, {
+          diff: typeof e.diff === "string" ? e.diff : null,
+          content: typeof e.content === "string" ? e.content : null,
+        });
       } catch {}
     }
     readOk = true;
   } catch {}
   // 读失败（EBUSY/EACCES 等）不缓存空结果——否则该会话会一直显示空清单直到文件再变化
   if (!readOk) { journalFileCache.delete(f); return null; }
-  const v = { mtimeMs: st.mtimeMs, size: st.size, head, entries };
-  journalFileCache.set(f, v);
+  const v: JournalFileEntry = { mtimeMs: st.mtimeMs, size: st.size, head, entries, metas, byKey };
+  journalHeadCache.set(f, { mtimeMs: st.mtimeMs, size: st.size, head });
+  touchJournalFileCache(f, v);
   return v;
 }
 
-function readSessionEdits(sessionId: string): { edits: Array<Record<string, unknown>>; fingerprint: string } {
-  const heads = new Map<string, { sid: string; parent: string | null }>(); // file -> ids
+// 解析当前会话及其全部后代子代理对应的 journal 文件集合与家族指纹（复用 head 缓存，不重复 stat、不读非本家族全文）
+function resolveSessionFamily(sessionId: string): { files: string[]; fingerprint: string } {
+  const heads = new Map<string, JournalHeadEntry>(); // file -> head entry (with mtimeMs/size)
   if (existsSync(EDIT_STORE)) {
     let names: string[] = [];
     try { names = readdirSync(EDIT_STORE); } catch { names = []; }
+    const existing = new Set<string>();
     for (const f of names) {
       if (!f.endsWith(".jsonl")) continue;
-      const parsed = readJournalFile(f);
-      if (parsed?.head) heads.set(f, parsed.head);
+      existing.add(f);
+      const h = readJournalHead(f);
+      if (h) heads.set(f, h);
+    }
+    // 惰性清理磁盘上已删除文件的死键，防止 journalHeadCache 随时间残留无效项
+    for (const k of journalHeadCache.keys()) {
+      if (!existing.has(k)) { journalHeadCache.delete(k); journalFileCache.delete(k); }
     }
   }
   // 逐层展开后代：子代理的子代理也归并进主会话视图
@@ -193,48 +364,71 @@ function readSessionEdits(sessionId: string): { edits: Array<Record<string, unkn
   let changed = true;
   while (changed) {
     changed = false;
-    for (const { sid, parent } of heads.values()) {
-      if (parent && wanted.has(parent) && !wanted.has(sid)) { wanted.add(sid); changed = true; }
+    for (const entry of heads.values()) {
+      const h = entry.head;
+      if (h && h.parent && wanted.has(h.parent) && !wanted.has(h.sid)) { wanted.add(h.sid); changed = true; }
     }
   }
   // 指纹只覆盖本会话家族（+自身兜底文件）：其他会话/后台子代理写自己的 journal
   // 不应触发当前会话的全量重传（全库指纹在多会话并行时永远命中不了）
   const selfFile = `${String(sessionId).replace(/[^A-Za-z0-9._-]/g, "_")}.jsonl`;
+  const files: string[] = [];
   const statList: Array<[string, number, number]> = [];
-  for (const [f, info] of heads) {
-    if (!wanted.has(info.sid)) continue;
-    try {
-      const st = statSync(join(EDIT_STORE, f));
-      statList.push([f, st.mtimeMs, st.size]);
-    } catch { continue; }
+  for (const [f, entry] of heads) {
+    if (!entry.head || !wanted.has(entry.head.sid)) continue;
+    files.push(f);
+    statList.push([f, entry.mtimeMs, entry.size]);
   }
-  if (!statList.some(([f]) => f === selfFile)) {
-    try {
-      const st = statSync(join(EDIT_STORE, selfFile));
-      statList.push([selfFile, st.mtimeMs, st.size]);
-    } catch {}
+  if (!files.includes(selfFile)) {
+    files.push(selfFile);
+    const selfHead = heads.get(selfFile) ?? readJournalHead(selfFile);
+    if (selfHead) statList.push([selfFile, selfHead.mtimeMs, selfHead.size]);
   }
   statList.sort((a, b) => (a[0] < b[0] ? -1 : 1));
-  const fingerprint = JSON.stringify(statList);
+  return { files, fingerprint: JSON.stringify(statList) };
+}
+
+function readSessionEdits(sessionId: string, metaOnly = false, expectedFingerprint?: string): { edits: Array<Record<string, unknown>>; fingerprint: string; unchanged?: boolean } {
+  const { files, fingerprint } = resolveSessionFamily(sessionId);
+  if (typeof expectedFingerprint === "string" && expectedFingerprint === fingerprint) {
+    return { unchanged: true, fingerprint, edits: [] };
+  }
   const out: Array<Record<string, unknown>> = [];
   const seen = new Set<string>();
-  const readOne = (f: string) => {
+  for (const f of files) {
     const parsed = readJournalFile(f);
-    if (!parsed) return;
-    for (const e of parsed.entries) {
-      const key = typeof e.callId === "string" && e.callId ? `c:${e.callId}` : `r:${f}:${out.length}`;
+    if (!parsed) continue;
+    const list = metaOnly ? parsed.metas : parsed.entries;
+    for (let i = 0; i < list.length; i++) {
+      const m = parsed.metas[i];
+      const key = String(m.key ?? `r:${f}:${i}`);
       if (seen.has(key)) continue;
       seen.add(key);
-      out.push(e);
+      out.push(list[i]);
     }
-  };
-  for (const [f, info] of heads) {
-    if (wanted.has(info.sid)) readOne(f);
   }
-  // 兜底：自身文件 head 解析失败也要读（保证主会话记录不丢）
-  readOne(selfFile);
   out.sort((a, b) => Number(b.ts ?? 0) - Number(a.ts ?? 0));
-  return { edits: out.slice(0, 200), fingerprint }; // newest first, last 200 calls
+  // metaOnly 模式全量返回轻量元数据（不截断历史）；兼容老客户端调用时仍保留 200 条上限防巨型载荷
+  return { edits: metaOnly ? out : out.slice(0, 200), fingerprint };
+}
+
+// 按需批量取指定条目的 diff/content 正文（严格限定在本会话家族内，命中内存缓存零磁盘读）
+function readEditBodies(sessionId: string, keys: string[]): Record<string, EditBody> {
+  const { files } = resolveSessionFamily(sessionId);
+  const want = new Set(keys);
+  const bodies: Record<string, EditBody> = {};
+  if (want.size === 0) return bodies;
+  for (const f of files) {
+    const parsed = readJournalFile(f);
+    if (!parsed) continue;
+    for (const k of want) {
+      if (bodies[k] !== undefined) continue;
+      const b = parsed.byKey.get(k);
+      if (b) bodies[k] = b;
+    }
+    if (Object.keys(bodies).length >= want.size) break;
+  }
+  return bodies;
 }
 
 // 本机已安装字体族（注册表枚举，进程内缓存；供设置页下拉选择）
@@ -370,12 +564,26 @@ const route = async (method: string, path: string, body: string): Promise<Record
     }
     const sessionId = String(input.sessionId ?? "");
     if (!sessionId) return { error: "sessionId required" };
-    const { edits, fingerprint } = readSessionEdits(sessionId);
-    // 指纹命中（面板传上次的 fingerprint）：journal 无变化，跳过几 MB 载荷传输
-    if (typeof input.fingerprint === "string" && input.fingerprint === fingerprint) {
-      return { unchanged: true, fingerprint, edits: [] };
-    }
+    const metaOnly = input.metaOnly === true;
+    const expectedFp = typeof input.fingerprint === "string" ? input.fingerprint : undefined;
+    const { edits, fingerprint, unchanged } = readSessionEdits(sessionId, metaOnly, expectedFp);
+    if (unchanged) return { unchanged: true, fingerprint, edits: [] };
     return { sessionId, edits, fingerprint };
+  }
+
+  if (method === "POST" && path === "/edit-bodies") {
+    let input: any = {};
+    try {
+      input = JSON.parse(body || "{}");
+    } catch {
+      return { error: "bad json body" };
+    }
+    const sessionId = String(input.sessionId ?? "");
+    if (!sessionId) return { error: "sessionId required" };
+    const rawKeys = Array.isArray(input.keys) ? input.keys.slice(0, 500) : [];
+    const keys = rawKeys.map((k: unknown) => String(k ?? "")).filter(Boolean);
+    const bodies = readEditBodies(sessionId, keys);
+    return { ok: true, bodies };
   }
 
   if (method === "POST" && path === "/tags") {
@@ -515,8 +723,9 @@ const route = async (method: string, path: string, body: string): Promise<Record
           if (info.isFile()) return { ok: true, state: "ready", direct: { path: query, size: info.size, mtime: info.mtimeMs } };
         } catch { /* 不存在 → 落回 Everything 检索 */ }
       }
-      // es.exe 候选：Everything 常见安装位置（含绿色版兜底），逐个探测
+      // es.exe 候选：先查 PATH 中的 es.exe，再探测 Everything 常见安装位置
       const esCandidates = [
+        "es.exe",
         process.env.ProgramFiles ? join(process.env.ProgramFiles, "Everything", "es.exe") : "",
         process.env["ProgramFiles(x86)"] ? join(process.env["ProgramFiles(x86)"], "Everything", "es.exe") : "",
         process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "Everything", "es.exe") : "",

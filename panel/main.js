@@ -16174,6 +16174,14 @@ ${GUEST_UI_LOOK_CSS}`;
     }
   });
   md.renderer.rules.image = (tokens, idx) => md.utils.escapeHtml(tokens[idx].content ?? "");
+  md.core.ruler.push("srcmap", (state) => {
+    for (const tok of state.tokens) {
+      if (tok.map && (tok.nesting === 1 || tok.type === "fence" || tok.type === "code_block" || tok.type === "hr")) {
+        tok.attrSet("data-sl", String(tok.map[0]));
+        tok.attrSet("data-el", String(tok.map[1]));
+      }
+    }
+  });
   var host = connectHost();
   var root = document.querySelector("#root");
   function h(tag, attrs, ...children) {
@@ -16446,12 +16454,161 @@ ${GUEST_UI_LOOK_CSS}`;
       a.addEventListener("auxclick", (e) => e.preventDefault());
     }
   }
+  function renderMarkdownDiff(target, newLines, addedLines, deletions) {
+    renderMarkdown(target, newLines.join("\n"));
+    for (const code2 of Array.from(target.querySelectorAll("pre > code[data-sl]"))) {
+      const pre = code2.parentElement;
+      if (pre) {
+        pre.setAttribute("data-sl", code2.getAttribute("data-sl"));
+        pre.setAttribute("data-el", code2.getAttribute("data-el"));
+      }
+      code2.removeAttribute("data-sl");
+      code2.removeAttribute("data-el");
+    }
+    const effectiveEnd = (sl, el2, isCode) => {
+      let end = el2;
+      if (!isCode) {
+        while (end > sl + 1 && !(newLines[end - 1] ?? "").trim()) end--;
+      }
+      return end;
+    };
+    const hasAddedInRange = (sl, el2, isCode) => {
+      const end = effectiveEnd(sl, el2, isCode);
+      for (let ln = sl; ln < end; ln++) {
+        if (addedLines.has(ln)) return true;
+      }
+      return false;
+    };
+    const allMapped = Array.from(target.querySelectorAll("[data-sl]"));
+    const slots = [];
+    for (const el2 of allMapped) {
+      const sl = Number(el2.getAttribute("data-sl"));
+      const rawEnd = Number(el2.getAttribute("data-el"));
+      if (!Number.isFinite(sl) || !Number.isFinite(rawEnd)) continue;
+      const firstChildMapped = el2.querySelector("[data-sl]");
+      if (!firstChildMapped) {
+        const markEl = el2.tagName === "P" && el2.parentElement?.tagName === "LI" && el2.parentElement.children.length === 1 ? el2.parentElement : el2;
+        slots.push({ el: markEl, sl, end: effectiveEnd(sl, rawEnd, markEl.tagName === "PRE") });
+      } else if (el2.tagName === "LI") {
+        const childSl = Number(firstChildMapped.getAttribute("data-sl"));
+        if (Number.isFinite(childSl) && sl < childSl) {
+          slots.push({ el: el2, sl, end: effectiveEnd(sl, childSl, false), tightParentLi: true });
+        }
+      }
+    }
+    const BLOCK_TAGS = /* @__PURE__ */ new Set(["UL", "OL", "PRE", "BLOCKQUOTE", "TABLE", "P", "DIV", "H1", "H2", "H3", "H4", "H5", "H6", "HR"]);
+    for (const slot of slots) {
+      if (!hasAddedInRange(slot.sl, slot.end, slot.el.tagName === "PRE")) continue;
+      if (slot.tightParentLi) {
+        const inlineNodes = [];
+        let curNode = slot.el.firstChild;
+        while (curNode && !(curNode.nodeType === 1 && BLOCK_TAGS.has(curNode.tagName))) {
+          inlineNodes.push(curNode);
+          curNode = curNode.nextSibling;
+        }
+        if (inlineNodes.length > 0) {
+          const span = h("span", { class: "svc-md-add svc-md-add-inline", "data-md-change": "1" });
+          slot.el.insertBefore(span, inlineNodes[0]);
+          for (const n of inlineNodes) span.appendChild(n);
+        }
+      } else {
+        slot.el.classList.add("svc-md-add");
+        slot.el.dataset.mdChange = "1";
+      }
+    }
+    const nonEmptyDels = deletions.filter((d) => d.lines.some((s) => s.trim().length > 0));
+    if (nonEmptyDels.length > 0) {
+      const findSlot = (beforeLine) => {
+        for (const s of slots) {
+          if (s.sl >= beforeLine || s.sl < beforeLine && beforeLine < s.end) return s;
+        }
+        return null;
+      };
+      const isSameKindChild = (tag, firstLine) => {
+        if (tag === "TABLE" || tag === "THEAD" || tag === "TBODY") return firstLine.includes("|");
+        if (tag === "UL" || tag === "OL") return /^\s*([-*+]|\d+[.)])\s+/.test(firstLine);
+        if (tag === "BLOCKQUOTE") return /^\s*>/.test(firstLine);
+        return false;
+      };
+      const CONTAINERS = /* @__PURE__ */ new Set(["TABLE", "THEAD", "TBODY", "UL", "OL", "BLOCKQUOTE"]);
+      for (const del of nonEmptyDels) {
+        const delText = del.lines.join("\n");
+        const firstLine = del.lines.find((s) => s.trim().length > 0) ?? "";
+        const hit = findSlot(del.beforeLine);
+        let anchor = hit ? hit.el : null;
+        if (anchor && hit && del.beforeLine <= hit.sl) {
+          while (anchor.parentElement && anchor.parentElement !== target && CONTAINERS.has(anchor.parentElement.tagName)) {
+            const p = anchor.parentElement;
+            const pSl = Number(p.getAttribute("data-sl"));
+            const sameStart = Number.isFinite(pSl) && pSl === hit.sl;
+            if (!sameStart) break;
+            if (isSameKindChild(p.tagName, firstLine)) break;
+            anchor = p;
+            if ((anchor.tagName === "THEAD" || anchor.tagName === "TBODY") && anchor.parentElement?.tagName === "TABLE") {
+              anchor = anchor.parentElement;
+            }
+          }
+        }
+        if (anchor && anchor.tagName === "LI" && anchor.parentElement) {
+          const li = h("li", { class: "svc-md-del svc-md-del-li", "data-md-change": "1" });
+          renderMarkdown(li, delText);
+          if (li.firstElementChild && (li.firstElementChild.tagName === "UL" || li.firstElementChild.tagName === "OL")) {
+            li.classList.add("svc-md-del-haslist");
+          }
+          anchor.parentElement.insertBefore(li, anchor);
+        } else if (anchor && anchor.tagName === "TR" && anchor.parentElement) {
+          const cols = Math.max(1, anchor.children.length);
+          const tr = h("tr", { class: "svc-md-del-tr", "data-md-change": "1" });
+          const td = document.createElement("td");
+          td.colSpan = cols;
+          const inner = h("div", { class: "svc-md-del" });
+          renderMarkdown(inner, delText);
+          td.appendChild(inner);
+          tr.appendChild(td);
+          anchor.parentElement.insertBefore(tr, anchor);
+        } else {
+          const box = h("div", { class: "svc-md-del", "data-md-change": "1" });
+          renderMarkdown(box, delText);
+          if (anchor && anchor.parentElement) anchor.parentElement.insertBefore(box, anchor);
+          else target.appendChild(box);
+        }
+      }
+    }
+    const marked = Array.from(target.querySelectorAll("[data-md-change='1']"));
+    const changeEls = [];
+    for (let i = 0; i < marked.length; i++) {
+      const cur = marked[i];
+      const prev = i > 0 ? marked[i - 1] : null;
+      const adjacent = !!(prev && prev.parentElement === cur.parentElement && prev.nextElementSibling === cur);
+      if (!adjacent) changeEls.push(cur);
+    }
+    return changeEls;
+  }
   function renderMdPreview(container, file) {
     const holder = h("div", { class: "svc-md" + (file.hunks.length > 1 ? " svc-md-multi" : "") });
     file.hunks.forEach((hunk, hi) => {
       const block2 = h("div", { class: "svc-md-block" });
       if (file.hunks.length > 1) block2.appendChild(h("div", { class: "svc-md-sep" }, `\u53D8\u66F4\u7247\u6BB5 ${hi + 1} / ${file.hunks.length}`));
-      renderMarkdown(block2, hunk.lines.filter((l) => l.t !== "-").map((l) => l.s).join("\n"));
+      const body = h("div");
+      const newLines = [];
+      const addedLines = /* @__PURE__ */ new Set();
+      const deletions = [];
+      let pendingDel = null;
+      for (const l of hunk.lines) {
+        if (l.t === "-") {
+          if (!pendingDel) {
+            pendingDel = { beforeLine: newLines.length, lines: [] };
+            deletions.push(pendingDel);
+          }
+          pendingDel.lines.push(l.s);
+        } else {
+          pendingDel = null;
+          if (l.t === "+") addedLines.add(newLines.length);
+          newLines.push(l.s);
+        }
+      }
+      renderMarkdownDiff(body, newLines, addedLines, deletions);
+      block2.appendChild(body);
       holder.appendChild(block2);
     });
     container.appendChild(holder);
@@ -16592,7 +16749,19 @@ ${GUEST_UI_LOOK_CSS}`;
       ));
     }
     const wrapCls = opts.wrap ? " svc-wrap" : "";
-    if (file.kind === "binary") section.appendChild(h("div", { class: "svc-file-note" }, "\u4E8C\u8FDB\u5236\u6587\u4EF6\uFF0C\u4E0D\u663E\u793A\u5185\u5BB9\u5BF9\u7167\u3002"));
+    if (file.kind === "deleted") {
+      section.appendChild(h(
+        "div",
+        { class: "svc-empty" },
+        h(
+          "div",
+          { class: "svc-empty-box" },
+          emptyIcon(),
+          h("div", { class: "svc-empty-title" }, "\u6587\u4EF6\u5DF2\u5220\u9664"),
+          h("div", { class: "svc-empty-note" }, "\u8BE5\u6587\u4EF6\u5728\u672C\u8F6E\u5DF2\u88AB\u5220\u9664\uFF0C\u65E0 diff \u53EF\u663E\u793A\u3002")
+        )
+      ));
+    } else if (file.kind === "binary") section.appendChild(h("div", { class: "svc-file-note" }, "\u4E8C\u8FDB\u5236\u6587\u4EF6\uFF0C\u4E0D\u663E\u793A\u5185\u5BB9\u5BF9\u7167\u3002"));
     else if (file.kind === "props") section.appendChild(h("pre", { class: "svc-file-note", style: "white-space:pre-wrap;margin:0;font-family:var(--svc-mono)" }, (file.raw ?? []).join("\n")));
     else if (file.kind === "raw") section.appendChild(h("pre", { class: "svc-file-note" + wrapCls, style: "white-space:pre;margin:0;font-family:var(--svc-mono)" }, (file.raw ?? []).join("\n")));
     else if (file.hunks.length === 0) section.appendChild(h("div", { class: "svc-file-note" }, "\u8BE5\u6587\u4EF6\u6CA1\u6709\u53EF\u663E\u793A\u7684\u6587\u672C\u5DEE\u5F02\u3002"));
@@ -16750,7 +16919,7 @@ ${GUEST_UI_LOOK_CSS}`;
       const st = countChanges(f);
       const bsp = splitPath(f.path);
       const dup = (pathTotal.get(f.path) ?? 1) > 1;
-      return { value: i, label: dup ? `${bsp.name} \xB7 \u7B2C ${seqByPos.get(i) ?? 1} \u6B21` : bsp.name, stats: st.added || st.deleted ? `+${st.added} \u2212${st.deleted}` : "", title: f.path };
+      return { value: i, label: dup ? `${bsp.name} \xB7 \u7B2C ${seqByPos.get(i) ?? 1} \u6B21` : bsp.name, stats: f.kind === "deleted" ? "\u5DF2\u5220\u9664" : st.added || st.deleted ? `+${st.added} \u2212${st.deleted}` : "", title: f.path };
     });
   }
   var detailNav = null;
@@ -16762,7 +16931,7 @@ ${GUEST_UI_LOOK_CSS}`;
   function paintDetail(host2, model, repaint, onNav) {
     detailNav = null;
     const firstIdx = model.files.length ? Math.max(0, Math.min(model.activeFile, model.files.length - 1)) : 0;
-    const navKey = model.files.length ? `${model.files[firstIdx].path}|${prefs.full ? 1 : 0}` : "";
+    const navKey = model.files.length ? `${model.title}|${model.when ?? ""}|${model.files[firstIdx].path}|${prefs.full ? 1 : 0}|${prefs.mdPreview ? 1 : 0}` : "";
     if (fullNavKey !== navKey) {
       fullNavKey = navKey;
       fullNav.els = [];
@@ -16772,9 +16941,9 @@ ${GUEST_UI_LOOK_CSS}`;
     }
     const { head, body } = rightPanel(host2);
     body.classList.add("svc-fit");
-    const line1 = h("div", { class: "svc-row", style: "min-width:0" });
-    head.appendChild(line1);
     if (model.files.length === 0) {
+      head.style.display = "none";
+      const listEl = model.emptyFiles && model.emptyFiles.length ? h("div", { class: "svc-empty-files" }, ...model.emptyFiles.map((p) => h("div", { class: "svc-empty-file", title: p }, p))) : null;
       body.appendChild(h(
         "div",
         { class: "svc-empty" },
@@ -16782,12 +16951,15 @@ ${GUEST_UI_LOOK_CSS}`;
           "div",
           { class: "svc-empty-box" },
           emptyIcon(),
-          h("div", { class: "svc-empty-title" }, model.title),
-          h("div", { class: "svc-empty-note" }, model.note ?? "\u6CA1\u6709\u53EF\u663E\u793A\u7684\u5DEE\u5F02\u3002")
+          h("div", { class: "svc-empty-title" }, model.title + (model.when ? ` \xB7 ${model.when}` : "")),
+          h("div", { class: "svc-empty-note" }, model.note ?? "\u6CA1\u6709\u53EF\u663E\u793A\u7684\u5DEE\u5F02\u3002"),
+          listEl
         )
       ));
       return;
     }
+    const line1 = h("div", { class: "svc-row", style: "min-width:0" });
+    head.appendChild(line1);
     const stats = statsOf(model.files);
     const total = model.files.length;
     const idx = Math.max(0, Math.min(model.activeFile, total - 1));
@@ -16799,13 +16971,16 @@ ${GUEST_UI_LOOK_CSS}`;
       const items = fileSelectItems(model.files);
       bar.appendChild(makeSearchSelect(items[idx], items, (i) => onNav?.(i)));
     }
+    const cur = model.files[idx];
+    const inFull = prefs.full && !!model.absPathOf;
+    const inMdPreview = prefs.mdPreview && /\.(md|markdown)$/i.test(cur.path);
     seg(bar, [
-      { label: "\u5E76\u6392", on: model.split && !prefs.full, onClick: () => {
+      { label: "\u5E76\u6392", on: model.split && !inFull, onClick: () => {
         prefs.split = true;
         prefs.full = false;
         repaint();
       } },
-      { label: "\u7EDF\u4E00", on: !model.split && !prefs.full, onClick: () => {
+      { label: "\u7EDF\u4E00", on: !model.split && !inFull, onClick: () => {
         prefs.split = false;
         prefs.full = false;
         repaint();
@@ -16815,27 +16990,29 @@ ${GUEST_UI_LOOK_CSS}`;
         repaint();
       } }] : []
     ]);
-    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (model.wrap ? " svc-on" : ""), type: "button", "aria-pressed": model.wrap ? "true" : "false", onClick: () => {
+    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (model.wrap && !inMdPreview ? " svc-on" : ""), type: "button", disabled: inMdPreview, title: inMdPreview ? "Markdown \u6E32\u67D3\u9884\u89C8\u4E0B\u81EA\u52A8\u6362\u884C" : void 0, "aria-pressed": model.wrap ? "true" : "false", onClick: () => {
+      const sc = host2.querySelector(".svc-detail");
+      if (sc && sc.scrollTop > 0) pendingRightScroll = sc.scrollTop;
       prefs.wrap = !prefs.wrap;
       repaint();
     } }, "\u6362\u884C"));
     if (model.files.some((f) => /\.(md|markdown)$/i.test(f.path))) {
-      bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.mdPreview ? " svc-on" : ""), type: "button", title: "Markdown \u53D8\u66F4\u4EE5\u6E32\u67D3\u9884\u89C8\u663E\u793A\uFF08\u6BCF\u5904\u53D8\u66F4\u5C55\u793A\u53D8\u66F4\u540E\u5185\u5BB9\uFF09", "aria-pressed": prefs.mdPreview ? "true" : "false", onClick: () => {
+      bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.mdPreview ? " svc-on" : ""), type: "button", title: "Markdown \u4EE5\u6E32\u67D3\u9884\u89C8\u663E\u793A\uFF08\u5DEE\u5F02\u6001\u5C55\u793A\u53D8\u66F4\u7247\u6BB5\uFF0C\u5168\u6587\u6001\u6E32\u67D3\u6574\u7BC7\u6587\u6863\uFF09", "aria-pressed": prefs.mdPreview ? "true" : "false", onClick: () => {
         prefs.mdPreview = !prefs.mdPreview;
         repaint();
       } }, "\u9884\u89C8"));
     }
     const navSlot = h("span", { class: "svc-navslot" });
     bar.appendChild(navSlot);
-    const cur = model.files[idx];
-    if (model.absPathOf) for (const b of openButtonsFor(model.absPathOf(cur))) bar.appendChild(b);
+    if (model.absPathOf && cur.kind !== "deleted") for (const b of openButtonsFor(model.absPathOf(cur))) bar.appendChild(b);
     head.appendChild(bar);
     head.appendChild(h("div", { class: "svc-head-sub", title: cur.path }, cur.path));
     const content = h("div", { class: "svc-detail", style: "flex:1;min-height:0" });
     body.appendChild(content);
-    if (prefs.full && model.absPathOf) {
+    let contentReady = true;
+    if (prefs.full && model.absPathOf && cur.kind !== "deleted") {
       const abs = model.absPathOf(cur);
-      if (abs) renderFullFileInto(content, cur, abs, { wrap: model.wrap, repaint, bare: true, split: model.split });
+      if (abs) contentReady = renderFullFileInto(content, cur, abs, { wrap: model.wrap, repaint, bare: true, split: model.split, mdPreview: prefs.mdPreview });
       else renderFileDiff(content, cur, { split: model.split, wrap: model.wrap, bare: true, mdPreview: prefs.mdPreview });
     } else {
       renderFileDiff(content, cur, { split: model.split, wrap: model.wrap, bare: true, openPath: model.absPathOf, mdPreview: prefs.mdPreview });
@@ -16846,7 +17023,7 @@ ${GUEST_UI_LOOK_CSS}`;
         if (next !== idx) onNav(next);
       };
     }
-    if (pendingRightScroll != null) {
+    if (contentReady && pendingRightScroll != null) {
       const t = pendingRightScroll;
       pendingRightScroll = null;
       fullNav.autoJumped = true;
@@ -16924,6 +17101,12 @@ ${GUEST_UI_LOOK_CSS}`;
   var editsActiveFile = 0;
   var editsParsed = /* @__PURE__ */ new Map();
   var sessionEditsCache = /* @__PURE__ */ new Map();
+  var editBodyCache = /* @__PURE__ */ new Map();
+  var editBodyErrors = /* @__PURE__ */ new Map();
+  var editBodyInflight = /* @__PURE__ */ new Map();
+  var EDIT_BODY_CACHE_MAX = 300;
+  var EDIT_TURN_BODY_CAP = 500;
+  var editBodySeq = 0;
   var wcDir = null;
   var wcState = "idle";
   var wcEntries = null;
@@ -17177,13 +17360,160 @@ ${GUEST_UI_LOOK_CSS}`;
   function statSpan(added, deleted) {
     return added || deleted ? h("span", { class: "svc-stats" }, h("span", { class: "svc-stat-add" }, "+" + added), h("span", { class: "svc-stat-del" }, "\u2212" + deleted)) : null;
   }
+  function entryKeyOf(e) {
+    if (typeof e.key === "string" && e.key) return e.key;
+    if (typeof e.callId === "string" && e.callId) return "c:" + e.callId;
+    return "";
+  }
+  function bodyCacheKey(sid, key) {
+    return `${sid}:${key}`;
+  }
+  function putEditBody(sid, key, body, minCap = EDIT_BODY_CACHE_MAX) {
+    const ck = bodyCacheKey(sid, key);
+    editBodyCache.delete(ck);
+    editBodyCache.set(ck, body);
+    const cap = Math.max(EDIT_BODY_CACHE_MAX, minCap);
+    while (editBodyCache.size > cap) {
+      const oldest = editBodyCache.keys().next().value;
+      if (oldest === void 0) break;
+      editBodyCache.delete(oldest);
+    }
+  }
+  function hasInlineBody(e) {
+    return e.diff !== void 0 || e.content !== void 0;
+  }
+  function needsEditBody(e, sid) {
+    if (!sid || hasInlineBody(e)) return false;
+    if (e.hasDiff !== true && e.hasContent !== true) return false;
+    const k = entryKeyOf(e);
+    if (!k) return false;
+    return !editBodyCache.has(bodyCacheKey(sid, k));
+  }
+  function getEditBody(e) {
+    if (hasInlineBody(e)) {
+      return {
+        diff: typeof e.diff === "string" ? e.diff : null,
+        content: typeof e.content === "string" ? e.content : null
+      };
+    }
+    const k = entryKeyOf(e);
+    if (sessionId && k) {
+      const ck = bodyCacheKey(sessionId, k);
+      const hit = editBodyCache.get(ck);
+      if (hit) {
+        editBodyCache.delete(ck);
+        editBodyCache.set(ck, hit);
+        return hit;
+      }
+    }
+    return { diff: null, content: null };
+  }
+  function entryStats(e, idx) {
+    if (typeof e.statAdd === "number") return { added: e.statAdd, deleted: Number(e.statDel ?? 0) };
+    return idx != null ? statsOf(filesOfEdit(idx)) : { added: 0, deleted: 0 };
+  }
+  function missingBodyKeys(idxs) {
+    const sid = sessionId;
+    const edits = editsEntries;
+    if (!sid || !edits) return [];
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const i of idxs) {
+      const e = edits[i];
+      if (!e) continue;
+      const k = entryKeyOf(e);
+      if (!k) continue;
+      const ck = bodyCacheKey(sid, k);
+      const hit = editBodyCache.get(ck);
+      if (hit) {
+        editBodyCache.delete(ck);
+        editBodyCache.set(ck, hit);
+        continue;
+      }
+      if (!needsEditBody(e, sid) || seen.has(k) || editBodyErrors.has(ck)) continue;
+      seen.add(k);
+      out.push(k);
+    }
+    return out;
+  }
+  function firstBodyError(idxs) {
+    const sid = sessionId;
+    const edits = editsEntries;
+    if (!sid || !edits) return null;
+    for (const i of idxs) {
+      const e = edits[i];
+      if (!e) continue;
+      const k = entryKeyOf(e);
+      if (!k) continue;
+      const err = editBodyErrors.get(bodyCacheKey(sid, k));
+      if (err) return err;
+    }
+    return null;
+  }
+  function loadEditBodies(keys, seq, onReady, minCap = EDIT_BODY_CACHE_MAX) {
+    const sid = sessionId;
+    if (!sid || keys.length === 0) return;
+    const effCap = Math.max(EDIT_BODY_CACHE_MAX, minCap, keys.length + 20);
+    const waits = [];
+    const toFetch = [];
+    for (const k of keys) {
+      const ck = bodyCacheKey(sid, k);
+      const inflight = editBodyInflight.get(ck);
+      if (inflight) waits.push(inflight);
+      else toFetch.push(k);
+    }
+    const CHUNK = 200;
+    for (let off = 0; off < toFetch.length; off += CHUNK) {
+      const chunk = toFetch.slice(off, off + CHUNK);
+      const p = withTimeout(svc("/edit-bodies", { sessionId: sid, keys: chunk }), 15e3).then((r) => {
+        if (r.error) {
+          for (const k of chunk) editBodyErrors.set(bodyCacheKey(sid, k), String(r.error));
+          return;
+        }
+        const bodies = r.bodies ?? {};
+        for (const k of chunk) {
+          editBodyErrors.delete(bodyCacheKey(sid, k));
+          putEditBody(sid, k, bodies[k] ?? { diff: null, content: null }, effCap);
+        }
+      }, (e) => {
+        const msg = String(e?.message ?? e);
+        for (const k of chunk) editBodyErrors.set(bodyCacheKey(sid, k), msg);
+      }).finally(() => {
+        for (const k of chunk) editBodyInflight.delete(bodyCacheKey(sid, k));
+      });
+      for (const k of chunk) editBodyInflight.set(bodyCacheKey(sid, k), p);
+      waits.push(p);
+    }
+    void Promise.all(waits).then(() => {
+      if (seq !== editBodySeq || sessionId !== sid) return;
+      onReady();
+    });
+  }
+  function renderBodyPending(host2, err, onRetry) {
+    if (err) {
+      host2.appendChild(h(
+        "div",
+        { class: "svc-empty" },
+        h(
+          "div",
+          { class: "svc-empty-box" },
+          h("div", { class: "svc-error", style: "width:100%;box-sizing:border-box" }, "\u52A0\u8F7D\u6539\u52A8\u6B63\u6587\u5931\u8D25\uFF1A" + err),
+          h("button", { class: "svc-btn", type: "button", onClick: onRetry }, "\u91CD\u8BD5")
+        )
+      ));
+    } else {
+      host2.appendChild(h("div", { class: "svc-empty" }, "\u6B63\u5728\u52A0\u8F7D\u6539\u52A8\u8BE6\u60C5\u2026"));
+    }
+  }
   function filesOfEdit(i) {
     const e = editsEntries[i];
+    if (needsEditBody(e, sessionId)) return [];
     let files = editsParsed.get(i);
     if (!files) {
-      files = typeof e.diff === "string" && e.diff ? parseUnifiedDiff(e.diff) : [];
-      if (files.length === 0 && typeof e.content === "string" && e.content && Array.isArray(e.files) && e.files.length) {
-        const lines = e.content.replace(/\r\n/g, "\n").split("\n");
+      const body = getEditBody(e);
+      files = body.diff ? parseUnifiedDiff(body.diff) : [];
+      if (files.length === 0 && body.content && Array.isArray(e.files) && e.files.length) {
+        const lines = body.content.replace(/\r\n/g, "\n").split("\n");
         files = e.files.map((p) => ({
           path: String(p),
           kind: "text",
@@ -17212,7 +17542,7 @@ ${GUEST_UI_LOOK_CSS}`;
   }
   function fetchEdits() {
     if (!sessionId) return Promise.resolve([]);
-    return svc("/session-edits", { sessionId }).then((r) => r.edits ?? [], () => []);
+    return svc("/session-edits", { sessionId, metaOnly: true }).then((r) => r.edits ?? [], () => []);
   }
   function saveEditsViewState(sid) {
     if (!sid) return;
@@ -17279,7 +17609,7 @@ ${GUEST_UI_LOOK_CSS}`;
       editsLoading = true;
       paintEditsLeft();
     }
-    return withTimeout(svc("/session-edits", { sessionId: sid, fingerprint: cached?.fp }), 15e3).then((r) => {
+    return withTimeout(svc("/session-edits", { sessionId: sid, fingerprint: cached?.fp, metaOnly: true }), 15e3).then((r) => {
       if (seq !== editsSeq) return;
       editsLoading = false;
       if (r.error) {
@@ -17357,7 +17687,7 @@ ${GUEST_UI_LOOK_CSS}`;
     const seq = ++editsSeq;
     const cached = sessionEditsCache.get(sid);
     const prev = editsEntries;
-    void withTimeout(svc("/session-edits", { sessionId: sid, fingerprint: cached?.fp }), 15e3).then((r) => {
+    void withTimeout(svc("/session-edits", { sessionId: sid, fingerprint: cached?.fp, metaOnly: true }), 15e3).then((r) => {
       if (seq !== editsSeq) return;
       if (r.error) return;
       if (r.unchanged && cached) {
@@ -17550,8 +17880,7 @@ ${GUEST_UI_LOOK_CSS}`;
       const sp = files.length ? splitPath(relTo(files[0], dir)) : { name: "\uFF08\u672A\u89E3\u6790\u5230\u6587\u4EF6\u8DEF\u5F84\uFF09", parent: "" };
       const nameText = files.length > 1 ? `${sp.name}  +${files.length - 1}` : sp.name;
       const badge = e.deleted ? { letter: "D", cls: "D" } : e.tool === "write" ? { letter: "A", cls: "A" } : e.tool === "edit" ? { letter: "M", cls: "M" } : { letter: "R", cls: "R" };
-      const parsed = filesOfEdit(i);
-      const st = parsed.length ? statsOf(parsed) : { added: 0, deleted: 0 };
+      const st = entryStats(e, i);
       return h(
         "button",
         { class: "svc-card" + (editsSelected === i ? " svc-on" : ""), type: "button", "data-i": String(i), title: `${e.tool} \xB7 ${fullTime(Number(e.ts))}${files.length > 1 ? ` \xB7 \u5171 ${files.length} \u4E2A\u6587\u4EF6` : ""}${sp.parent ? ` \xB7 ${sp.parent}` : ""}`, onClick: () => selectEdit(i) },
@@ -17561,7 +17890,7 @@ ${GUEST_UI_LOOK_CSS}`;
           h("span", { class: "svc-act svc-act-" + badge.cls }, badge.letter),
           h("span", { class: "svc-card-path", title: files[0] ?? "" }, nameText),
           childTagEl(e),
-          parsed.length ? statSpan(st.added, st.deleted) : e.deleted ? h("span", { class: "svc-note", style: "padding:0" }, "\u5DF2\u5220\u9664") : null,
+          st.added || st.deleted ? statSpan(st.added, st.deleted) : e.deleted ? h("span", { class: "svc-note", style: "padding:0" }, "\u5DF2\u5220\u9664") : null,
           h("span", { class: "svc-when", title: fullTime(Number(e.ts)) }, smartWhen(Number(e.ts)))
         )
       );
@@ -17583,12 +17912,9 @@ ${GUEST_UI_LOOK_CSS}`;
         const idxs = byFile.get(key);
         let added = 0, deleted = 0;
         for (const i of idxs) {
-          const f = filesOfEdit(i)[0];
-          if (f) {
-            const s = countChanges(f);
-            added += s.added;
-            deleted += s.deleted;
-          }
+          const s = entryStats(edits[i], i);
+          added += s.added;
+          deleted += s.deleted;
         }
         const sp = splitPath(key);
         const first = edits[idxs[0]];
@@ -17640,8 +17966,8 @@ ${GUEST_UI_LOOK_CSS}`;
         for (const i of idxs) kinds[editKind(edits[i])] += 1;
         const kindText = [["\u4FEE\u6539", kinds.edit], ["\u65B0\u589E", kinds.add], ["\u5220\u9664", kinds.del], ["\u5176\u4ED6", kinds.other]].filter((x) => x[1] > 0).map((x) => x[0] + " " + x[1]).join(" \xB7 ");
         let added = 0, deleted = 0;
-        for (const i of idxs) for (const f of filesOfEdit(i)) {
-          const s = countChanges(f);
+        for (const i of idxs) {
+          const s = entryStats(edits[i], i);
           added += s.added;
           deleted += s.deleted;
         }
@@ -17777,6 +18103,7 @@ ${GUEST_UI_LOOK_CSS}`;
   }
   function paintEditsTurnRight() {
     if (editsGroupBy !== "turn") return;
+    const seq = ++editBodySeq;
     detailNav = null;
     const edits = editsEntries ?? [];
     const shown = [];
@@ -17786,37 +18113,91 @@ ${GUEST_UI_LOOK_CSS}`;
     const turns = buildEditsTurns(edits, shown);
     const nums = buildTurnNumbers(edits);
     const t = turns.find((x) => x.key === turnSelKey);
-    const { head, body } = rightPanel(editsRight);
     if (!t) {
-      body.appendChild(h("div", { class: "svc-empty" }, (editsLayout === "bottom" ? "\u5728\u4E0A\u65B9" : "\u5728\u5DE6\u4FA7") + "\u9009\u62E9\u4E00\u4E2A\u8F6E\u6B21\uFF0C\u8FD9\u91CC\u56DE\u653E\u8BE5\u6B21\u53D8\u66F4\u7684\u5168\u90E8\u6587\u4EF6\u4E0E diff"));
+      const { body } = rightPanel(editsRight);
+      body.appendChild(h("div", { class: "svc-empty" }, (editsLayout === "bottom" || document.body.classList.contains("svc-narrow") ? "\u5728\u4E0A\u65B9" : "\u5728\u5DE6\u4FA7") + "\u9009\u62E9\u4E00\u4E2A\u8F6E\u6B21\uFF0C\u8FD9\u91CC\u56DE\u653E\u8BE5\u6B21\u53D8\u66F4\u7684\u5168\u90E8\u6587\u4EF6\u4E0E diff"));
       return;
     }
     const idxs = t.idxs;
     const num = nums.get(t.key) ?? 0;
-    const files = idxs.flatMap((i) => filesOfEdit(i));
     const fileCount = new Set(idxs.flatMap((i) => Array.isArray(edits[i].files) ? edits[i].files.map(String) : [])).size;
-    const st = statsOf(files);
     const kinds = { edit: 0, add: 0, del: 0, other: 0 };
     for (const i of idxs) kinds[editKind(edits[i])] += 1;
     const kindText = [["\u4FEE\u6539", kinds.edit], ["\u65B0\u589E", kinds.add], ["\u5220\u9664", kinds.del], ["\u5176\u4ED6", kinds.other]].filter((x) => x[1] > 0).map((x) => x[0] + " " + x[1]).join(" \xB7 ");
     const first = edits[idxs[0]], last = edits[idxs[idxs.length - 1]];
+    const titleText = `\u7B2C ${num} \u8F6E \xB7 ${idxs.length} \u6761\u6539\u52A8 \xB7 ${fileCount} \u6587\u4EF6`;
+    const whenText = fullTime(Number(first.ts));
+    const err = firstBodyError(idxs);
+    const need = missingBodyKeys(idxs);
+    if (idxs.length > EDIT_TURN_BODY_CAP && (need.length > 0 || err)) {
+      const { head, body } = rightPanel(editsRight);
+      body.classList.add("svc-fit");
+      const line1 = h("div", { class: "svc-row", style: "min-width:0" });
+      line1.appendChild(h("span", { class: "svc-head-path" }, `${titleText} \xB7 ${whenText}`));
+      head.appendChild(line1);
+      body.appendChild(h(
+        "div",
+        { class: "svc-empty" },
+        h(
+          "div",
+          { class: "svc-empty-box" },
+          emptyIcon(),
+          h("div", { class: "svc-empty-title" }, `\u8BE5\u8F6E\u6539\u52A8\u8FC7\u591A\uFF08\u5171 ${idxs.length} \u6761\uFF09`),
+          h("div", { class: "svc-empty-note" }, "\u5355\u8F6E\u6761\u6570\u8D85\u8FC7\u6309\u9700\u5C55\u793A\u4E0A\u9650\uFF0C\u8BF7\u5207\u5230\u300C\u6309\u6587\u4EF6\u300D\u6216\u300C\u6309\u65F6\u95F4\u300D\u9010\u6761\u67E5\u770B\u3002")
+        )
+      ));
+      return;
+    }
+    if (err || need.length > 0) {
+      const { head, body } = rightPanel(editsRight);
+      body.classList.add("svc-fit");
+      const line1 = h("div", { class: "svc-row", style: "min-width:0" });
+      line1.appendChild(h("span", { class: "svc-head-path" }, `${titleText} \xB7 ${whenText}`));
+      let added = 0, deleted = 0;
+      for (const i of idxs) {
+        const s = entryStats(edits[i]);
+        added += s.added;
+        deleted += s.deleted;
+      }
+      if (added || deleted) line1.appendChild(statSpan(added, deleted));
+      head.appendChild(line1);
+      renderBodyPending(body, err, () => {
+        editBodyErrors.clear();
+        paintEditsTurnRight();
+      });
+      if (!err && need.length > 0) loadEditBodies(need, seq, () => paintEditsTurnRight(), idxs.length + 20);
+      return;
+    }
+    const deletedFiles = Array.from(new Set(idxs.filter((i) => !!edits[i].deleted).flatMap((i) => Array.isArray(edits[i].files) ? edits[i].files.map(String) : [])));
+    const allDeleted = idxs.length > 0 && idxs.every((i) => !!edits[i].deleted);
+    const files = [];
+    for (const i of idxs) {
+      if (edits[i].deleted) {
+        if (!allDeleted && Array.isArray(edits[i].files)) {
+          for (const p of edits[i].files) files.push({ path: String(p), kind: "deleted", hunks: [] });
+        }
+      } else {
+        files.push(...filesOfEdit(i));
+      }
+    }
+    const turnEmptyNote = allDeleted ? "\u8BE5\u8F6E\u6B21\u4E3A\u5220\u9664\u64CD\u4F5C\uFF0C\u6587\u4EF6\u5DF2\u88AB\u5220\u9664\uFF0C\u65E0 diff \u53EF\u663E\u793A\u3002" : deletedFiles.length > 0 ? "\u8BE5\u8F6E\u6B21\u5305\u542B\u6587\u4EF6\u5220\u9664\u64CD\u4F5C\uFF0C\u5176\u4F59\u8BB0\u5F55\u65E0\u7ED3\u6784\u5316 diff \u53EF\u663E\u793A\u3002" : "\u8BE5\u8F6E\u6B21\u6CA1\u6709\u7ED3\u6784\u5316 diff\uFF08\u901A\u5E38\u662F\u65B0\u5EFA\u6587\u4EF6\u6216 shell \u547D\u4EE4\u6539\u7684\uFF09\u3002";
     paintDetail(editsRight, {
-      title: `\u7B2C ${num} \u8F6E \xB7 ${idxs.length} \u6761\u6539\u52A8 \xB7 ${fileCount} \u6587\u4EF6`,
-      when: fullTime(Number(first.ts)),
-      tip: `${kindText} \xB7 ${fullTime(Number(last.ts))} \u2013 ${fullTime(Number(first.ts))}`,
+      title: titleText,
+      when: whenText,
+      tip: `${kindText} \xB7 ${fullTime(Number(last.ts))} \u2013 ${whenText}`,
       files,
       activeFile: editsActiveFile,
       split: prefs.split,
       wrap: prefs.wrap,
       absPathOf: (f) => resolvePath(f.path, dir),
-      note: "\u8BE5\u8F6E\u6B21\u6CA1\u6709\u7ED3\u6784\u5316 diff\uFF08\u901A\u5E38\u662F\u65B0\u5EFA\u6587\u4EF6\u6216 shell \u547D\u4EE4\u6539\u7684\uFF09\u3002"
+      note: turnEmptyNote,
+      emptyFiles: deletedFiles.length ? deletedFiles : void 0
     }, () => paintEditsTurnRight(), (idx) => {
       editsActiveFile = idx;
       fullNav.idx = -1;
       fullNav.autoJumped = false;
       paintEditsTurnRight();
     });
-    void head;
   }
   function paintEditsRight() {
     if (editsGroupBy === "file") {
@@ -17827,6 +18208,7 @@ ${GUEST_UI_LOOK_CSS}`;
       paintEditsTurnRight();
       return;
     }
+    const seq = ++editBodySeq;
     if (editsSelected == null || !editsEntries || !editsEntries[editsSelected]) {
       detailNav = null;
       const { body } = rightPanel(editsRight);
@@ -17835,18 +18217,41 @@ ${GUEST_UI_LOOK_CSS}`;
     }
     const i = editsSelected;
     const e = editsEntries[i];
-    const files = filesOfEdit(i);
     const files0 = Array.isArray(e.files) && e.files.length ? e.files.map(String) : [];
+    const isWriteOnly = e.hasDiff !== void 0 ? !e.hasDiff && !!e.hasContent : !e.diff && !!e.content;
+    const titleText = `${e.tool}${e.deleted ? " \xB7 \u5220\u9664" : isWriteOnly ? " \xB7 \u65B0\u5EFA/\u6574\u4F53\u5199\u5165" : ""}${files0.length > 1 ? ` \xB7 \u5171 ${files0.length} \u4E2A\u6587\u4EF6` : ""}`;
+    const whenText = fullTime(Number(e.ts));
+    const err = firstBodyError([i]);
+    const need = missingBodyKeys([i]);
+    if (err || need.length > 0) {
+      detailNav = null;
+      const { head, body } = rightPanel(editsRight);
+      body.classList.add("svc-fit");
+      const line1 = h("div", { class: "svc-row", style: "min-width:0" });
+      line1.appendChild(h("span", { class: "svc-head-path" }, `${titleText} \xB7 ${whenText}`));
+      const st = entryStats(e);
+      if (st.added || st.deleted) line1.appendChild(statSpan(st.added, st.deleted));
+      head.appendChild(line1);
+      if (files0[0]) head.appendChild(h("div", { class: "svc-head-sub", title: files0[0] }, files0[0]));
+      renderBodyPending(body, err, () => {
+        editBodyErrors.clear();
+        paintEditsRight();
+      });
+      if (!err && need.length > 0) loadEditBodies(need, seq, () => paintEditsRight());
+      return;
+    }
+    const files = filesOfEdit(i);
     paintDetail(editsRight, {
       // 行1 = 操作类型 · 时间（新建/整体写入附注）；行3 路径由 paintDetail 统一渲染当前文件全路径
-      title: `${e.tool}${!e.diff && e.content ? " \xB7 \u65B0\u5EFA/\u6574\u4F53\u5199\u5165" : ""}${files0.length > 1 ? ` \xB7 \u5171 ${files0.length} \u4E2A\u6587\u4EF6` : ""}`,
-      when: fullTime(Number(e.ts)),
+      title: titleText,
+      when: whenText,
       files,
       activeFile: editsActiveFile,
       split: prefs.split,
       wrap: prefs.wrap,
       absPathOf: (f) => resolvePath(f.path, dir),
-      note: e.deleted ? "\u8BE5\u6761\u4E3A\u5220\u9664\u64CD\u4F5C\u8BB0\u5F55\uFF08bash \u5220\u9664\u547D\u4EE4\uFF09\uFF0C\u6587\u4EF6\u5DF2\u4E0D\u5B58\u5728\uFF0C\u65E0 diff \u53EF\u663E\u793A\u3002" : "\u8FD9\u6761\u6539\u52A8\u6CA1\u6709\u7ED3\u6784\u5316 diff\uFF08\u901A\u5E38\u662F\u65B0\u5EFA\u6587\u4EF6\u6216 shell \u547D\u4EE4\u6539\u7684\uFF09\uFF0C\u53BB\u300C\u5DE5\u4F5C\u526F\u672C\u300D\u89C6\u56FE\u770B\u8BE5\u6587\u4EF6\u4E0E BASE \u7684\u5DEE\u5F02\u3002"
+      note: e.deleted ? "\u8BE5\u6761\u4E3A\u5220\u9664\u64CD\u4F5C\uFF0C\u6587\u4EF6\u5DF2\u88AB\u5220\u9664\uFF0C\u65E0 diff \u53EF\u663E\u793A\u3002" : "\u8FD9\u6761\u6539\u52A8\u6CA1\u6709\u7ED3\u6784\u5316 diff\uFF08\u901A\u5E38\u662F\u65B0\u5EFA\u6587\u4EF6\u6216 shell \u547D\u4EE4\u6539\u7684\uFF09\uFF0C\u53BB\u300C\u5DE5\u4F5C\u526F\u672C\u300D\u89C6\u56FE\u770B\u8BE5\u6587\u4EF6\u4E0E BASE \u7684\u5DEE\u5F02\u3002",
+      emptyFiles: e.deleted && files0.length ? files0 : void 0
     }, () => paintEditsRight(), (idx) => {
       editsActiveFile = idx;
       fullNav.idx = -1;
@@ -17859,15 +18264,17 @@ ${GUEST_UI_LOOK_CSS}`;
   function paintEditsFileRight() {
     detailNav = null;
     if (editsGroupBy !== "file") return;
+    const seq = ++editBodySeq;
     const { head, body } = rightPanel(editsRight);
+    body.classList.add("svc-fit");
     if (!fileSelKey) {
       body.appendChild(h("div", { class: "svc-empty" }, (editsLayout === "bottom" || document.body.classList.contains("svc-narrow") ? "\u5728\u4E0A\u65B9" : "\u5728\u5DE6\u4FA7") + "\u9009\u62E9\u4E00\u4E2A\u6587\u4EF6\uFF0C\u8FD9\u91CC\u6309\u4FEE\u6539\u8F6E\u6B21\u56DE\u653E\u5B83\u7684\u6BCF\u6B21\u53D8\u66F4"));
       return;
     }
     const edits = editsEntries ?? [];
     const rounds = [];
-    edits.forEach((e2, i) => {
-      if (editMatchesFilters(e2) && editFileKey(e2) === fileSelKey) rounds.push(i);
+    edits.forEach((e, i) => {
+      if (editMatchesFilters(e) && editFileKey(e) === fileSelKey) rounds.push(i);
     });
     if (rounds.length === 0) {
       body.appendChild(h("div", { class: "svc-empty" }, "\u6CA1\u6709\u5339\u914D\u7684\u4FEE\u6539\u8F6E\u6B21\uFF08\u5F53\u524D\u8FC7\u6EE4\u6761\u4EF6\u4E0B\u8BE5\u6587\u4EF6\u65E0\u8BB0\u5F55\uFF09"));
@@ -17879,12 +18286,11 @@ ${GUEST_UI_LOOK_CSS}`;
       fileRoundCallId = null;
     }
     let added = 0, deleted = 0;
-    const parsedRounds = rounds.map((i) => {
-      const f2 = filesOfEdit(i)[0];
-      const s = f2 ? countChanges(f2) : { added: 0, deleted: 0 };
+    const roundStats = rounds.map((i) => {
+      const s = entryStats(edits[i], i);
       added += s.added;
       deleted += s.deleted;
-      return f2;
+      return s;
     });
     const line1 = h("div", { class: "svc-row", style: "min-width:0" });
     line1.appendChild(h("span", { class: "svc-head-path", title: fileSelKey }, `${sp.name} \xB7 ${rounds.length} \u8F6E \xB7 ${fullTime(Number(edits[rounds[0]].ts))}`));
@@ -17893,12 +18299,21 @@ ${GUEST_UI_LOOK_CSS}`;
     const total = rounds.length;
     let selPos = fileRoundCallId ? rounds.findIndex((i) => String(edits[i].callId ?? "") === fileRoundCallId) : 0;
     if (selPos < 0) selPos = 0;
-    const e = edits[rounds[selPos]];
-    const f = parsedRounds[selPos];
+    const curIdx = rounds[selPos];
+    const curEntry = edits[curIdx];
+    const canFull = !!fileSelKey && !fileSelKey.startsWith("(");
+    const inFull = prefs.full && canFull;
+    const navKey = `file:${fileSelKey}|${entryKeyOf(curEntry)}|${inFull ? 1 : 0}|${prefs.mdPreview ? 1 : 0}`;
+    if (fullNavKey !== navKey) {
+      fullNavKey = navKey;
+      fullNav.els = [];
+      fullNav.scroller = null;
+      fullNav.idx = -1;
+      fullNav.autoJumped = false;
+    }
     const labels = rounds.map((i, p) => {
       const ee = edits[i];
-      const ff = parsedRounds[p];
-      const s2 = ff ? countChanges(ff) : { added: 0, deleted: 0 };
+      const s2 = roundStats[p];
       return { value: p, label: `\u7B2C ${total - p} \u8F6E \xB7 ${ee.tool}${childSuffix(ee)} \xB7 ${fullTime(Number(ee.ts))}`, stats: s2.added || s2.deleted ? `+${s2.added} \u2212${s2.deleted}` : "" };
     });
     const curLabel = labels[selPos] ?? { value: selPos, label: "", stats: "" };
@@ -17909,47 +18324,107 @@ ${GUEST_UI_LOOK_CSS}`;
     const bar = h("div", { class: "svc-toolbar" });
     bar.appendChild(makeSearchSelect({ ...curLabel, title: curLabel.label }, labels, pickRound));
     seg(bar, [
-      { label: "\u5E76\u6392", on: prefs.split, onClick: () => {
+      { label: "\u5E76\u6392", on: prefs.split && !inFull, onClick: () => {
         prefs.split = true;
+        prefs.full = false;
         paintEditsFileRight();
       } },
-      { label: "\u7EDF\u4E00", on: !prefs.split, onClick: () => {
+      { label: "\u7EDF\u4E00", on: !prefs.split && !inFull, onClick: () => {
         prefs.split = false;
+        prefs.full = false;
         paintEditsFileRight();
-      } }
+      } },
+      ...canFull ? [{ label: "\u5168\u6587", on: prefs.full, onClick: () => {
+        prefs.full = !prefs.full;
+        paintEditsFileRight();
+      } }] : []
     ]);
-    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.wrap ? " svc-on" : ""), type: "button", "aria-pressed": prefs.wrap ? "true" : "false", onClick: () => {
+    const isMdFile = /\.(md|markdown)$/i.test(fileSelKey);
+    const inMdPreview = prefs.mdPreview && isMdFile;
+    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.wrap && !inMdPreview ? " svc-on" : ""), type: "button", disabled: inMdPreview, title: inMdPreview ? "Markdown \u6E32\u67D3\u9884\u89C8\u4E0B\u81EA\u52A8\u6362\u884C" : void 0, "aria-pressed": prefs.wrap ? "true" : "false", onClick: () => {
+      const sc = editsRight.querySelector(".svc-detail");
+      if (sc && sc.scrollTop > 0) pendingRightScroll = sc.scrollTop;
       prefs.wrap = !prefs.wrap;
       paintEditsFileRight();
     } }, "\u6362\u884C"));
-    if (/\.(md|markdown)$/i.test(fileSelKey)) {
-      bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.mdPreview ? " svc-on" : ""), type: "button", title: "Markdown \u53D8\u66F4\u4EE5\u6E32\u67D3\u9884\u89C8\u663E\u793A\uFF08\u6BCF\u8F6E\u5C55\u793A\u53D8\u66F4\u540E\u5185\u5BB9\uFF09", "aria-pressed": prefs.mdPreview ? "true" : "false", onClick: () => {
+    if (isMdFile) {
+      bar.appendChild(h("button", { class: "svc-btn svc-chiptgl" + (prefs.mdPreview ? " svc-on" : ""), type: "button", title: "Markdown \u4EE5\u6E32\u67D3\u9884\u89C8\u663E\u793A\uFF08\u5DEE\u5F02\u6001\u5C55\u793A\u53D8\u66F4\u7247\u6BB5\uFF0C\u5168\u6587\u6001\u6E32\u67D3\u6574\u7BC7\u6587\u6863\uFF09", "aria-pressed": prefs.mdPreview ? "true" : "false", onClick: () => {
         prefs.mdPreview = !prefs.mdPreview;
         paintEditsFileRight();
       } }, "\u9884\u89C8"));
     }
     const navSlot = h("span", { class: "svc-navslot" });
     bar.appendChild(navSlot);
-    for (const b of openButtonsFor(fileSelKey)) bar.appendChild(b);
+    if (canFull) for (const b of openButtonsFor(fileSelKey)) bar.appendChild(b);
     head.appendChild(bar);
     head.appendChild(h("div", { class: "svc-head-sub", title: fileSelKey }, fileSelKey));
     const content = h("div", { class: "svc-detail", style: "flex:1;min-height:0" });
     body.appendChild(content);
-    if (f) renderFileDiff(content, f, { split: prefs.split, wrap: prefs.wrap, bare: true, mdPreview: prefs.mdPreview });
-    else content.appendChild(h("div", { class: "svc-file-note" }, "\u8BE5\u8F6E\u6CA1\u6709\u7ED3\u6784\u5316 diff\uFF08\u901A\u5E38\u662F\u65B0\u5EFA/\u6574\u4F53\u5199\u5165\u4EE5\u5916\u7684 shell \u4FEE\u6539\uFF09\u3002"));
     if (total > 1) {
       detailNav = (delta) => {
         const next = Math.max(0, Math.min(total - 1, selPos + delta));
         if (next !== selPos) pickRound(next);
       };
     }
-    if (pendingRightScroll != null) {
-      const t = pendingRightScroll;
-      pendingRightScroll = null;
-      requestAnimationFrame(() => {
-        content.scrollTop = t;
-      });
-    }
+    const paintRoundBody = () => {
+      if (!content.isConnected || editsGroupBy !== "file") return;
+      clear(content);
+      const curKey = entryKeyOf(curEntry);
+      const liveIdx = curKey ? (editsEntries ?? []).findIndex((x) => entryKeyOf(x) === curKey) : curIdx;
+      if (liveIdx < 0 || !editsEntries?.[liveIdx]) {
+        content.appendChild(h("div", { class: "svc-file-note" }, "\u8BE5\u8F6E\u8BB0\u5F55\u5DF2\u66F4\u65B0\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u3002"));
+        return;
+      }
+      const err = firstBodyError([liveIdx]);
+      const need = missingBodyKeys([liveIdx]);
+      if (err || need.length > 0) {
+        renderBodyPending(content, err, () => {
+          editBodyErrors.clear();
+          paintRoundBody();
+        });
+        if (!err && need.length > 0) loadEditBodies(need, seq, paintRoundBody);
+        return;
+      }
+      const f = filesOfEdit(liveIdx)[0];
+      if (!f) {
+        fullNav.els = [];
+        fullNav.scroller = null;
+        fullNav.idx = -1;
+        if (curEntry.deleted) {
+          content.appendChild(h(
+            "div",
+            { class: "svc-empty" },
+            h(
+              "div",
+              { class: "svc-empty-box" },
+              emptyIcon(),
+              h("div", { class: "svc-empty-title" }, "\u6587\u4EF6\u5DF2\u5220\u9664"),
+              h("div", { class: "svc-empty-note" }, "\u8BE5\u8F6E\u4E3A\u5220\u9664\u64CD\u4F5C\uFF0C\u6587\u4EF6\u5DF2\u88AB\u5220\u9664\uFF0C\u65E0 diff \u53EF\u663E\u793A\u3002")
+            )
+          ));
+        } else {
+          content.appendChild(h("div", { class: "svc-file-note" }, "\u8BE5\u8F6E\u6CA1\u6709\u7ED3\u6784\u5316 diff\uFF08\u901A\u5E38\u662F\u65B0\u5EFA/\u6574\u4F53\u5199\u5165\u4EE5\u5916\u7684 shell \u4FEE\u6539\uFF09\u3002"));
+        }
+        mountFullNav(navSlot);
+        return;
+      }
+      let contentReady = true;
+      if (inFull) {
+        contentReady = renderFullFileInto(content, f, fileSelKey, { wrap: prefs.wrap, repaint: paintRoundBody, bare: true, split: prefs.split, mdPreview: prefs.mdPreview });
+      } else {
+        renderFileDiff(content, f, { split: prefs.split, wrap: prefs.wrap, bare: true, mdPreview: prefs.mdPreview });
+      }
+      if (contentReady && pendingRightScroll != null) {
+        const t = pendingRightScroll;
+        pendingRightScroll = null;
+        fullNav.autoJumped = true;
+        requestAnimationFrame(() => {
+          content.scrollTop = t;
+        });
+      }
+      mountFullNav(navSlot);
+    };
+    paintRoundBody();
   }
   function resetWcData() {
     wcState = "idle";
@@ -18395,11 +18870,14 @@ ${GUEST_UI_LOOK_CSS}`;
   }
   async function doRefreshActiveView() {
     if (activeView === "edits") {
+      const hadBodyErr = editBodyErrors.size > 0;
       editsSeq++;
       editsLoading = false;
       fullFileErrors.clear();
       fileContentCache.clear();
+      editBodyErrors.clear();
       await loadEdits();
+      if (hadBodyErr) paintEditsRight();
     } else if (activeView === "wc") {
       if (wcDir && sessionId) {
         wcParsed.clear();
@@ -18540,11 +19018,17 @@ ${GUEST_UI_LOOK_CSS}`;
   function renderFullFileInto(host2, file, abs, opts) {
     const cached = fileContentCache.get(abs);
     if (!cached && fullFileErrors.has(abs)) {
+      fullNav.els = [];
+      fullNav.scroller = null;
+      fullNav.idx = -1;
       host2.appendChild(h("div", { class: "svc-file-note", style: "color:var(--svc-warn)" }, "\u26A0 \u5168\u6587\u4E0D\u53EF\u7528\uFF1A" + fullFileErrors.get(abs) + "\u3002\u5DF2\u56DE\u9000\u4E3A\u5DEE\u5F02\u89C6\u56FE\u3002"));
-      renderFileDiff(host2, file, { split: opts.split !== false, wrap: opts.wrap, bare: opts.bare, mdPreview: false });
-      return;
+      renderFileDiff(host2, file, { split: opts.split !== false, wrap: opts.wrap, bare: opts.bare, mdPreview: opts.mdPreview });
+      return true;
     }
     if (!cached) {
+      fullNav.els = [];
+      fullNav.scroller = null;
+      fullNav.idx = -1;
       if (!fullFilePending.has(abs)) {
         fullFilePending.add(abs);
         void svc("/read", { path: abs }).then((r) => {
@@ -18561,15 +19045,48 @@ ${GUEST_UI_LOOK_CSS}`;
         });
       }
       host2.appendChild(h("div", { class: "svc-file-note" }, "\u6B63\u5728\u8BFB\u53D6\u5168\u6587\u2026\uFF08\u9996\u6B21\u67E5\u770B\u540E\u8FDB\u7F13\u5B58\uFF09"));
-      return;
+      return false;
     }
     if (cached.binary) {
+      fullNav.els = [];
+      fullNav.scroller = null;
+      fullNav.idx = -1;
       host2.appendChild(h("div", { class: "svc-file-note" }, "\u4E8C\u8FDB\u5236\u6587\u4EF6\uFF0C\u65E0\u6CD5\u5168\u6587\u5BF9\u7167\u3002"));
-      return;
+      return true;
+    }
+    if (opts.mdPreview && /\.(md|markdown)$/i.test(file.path || abs)) {
+      const holder = h("div", { class: "svc-md" });
+      if (cached.truncated) holder.appendChild(h("div", { class: "svc-file-note" }, "\u6587\u4EF6\u8F83\u5927\uFF0C\u4EC5\u6E32\u67D3\u524D 400KB\u3002"));
+      const block2 = h("div", { class: "svc-md-block" });
+      const rows2 = buildFullFileRows(file, cached.text);
+      const newLines = [];
+      const addedLines = /* @__PURE__ */ new Set();
+      const deletions = [];
+      let pendingDel = null;
+      for (const row of rows2) {
+        if (row.kind === "del") {
+          if (!pendingDel) {
+            pendingDel = { beforeLine: newLines.length, lines: [] };
+            deletions.push(pendingDel);
+          }
+          pendingDel.lines.push(row.s);
+        } else {
+          pendingDel = null;
+          if (row.kind === "add") addedLines.add(newLines.length);
+          newLines.push(row.s);
+        }
+      }
+      const changeEls2 = renderMarkdownDiff(block2, newLines, addedLines, deletions);
+      holder.appendChild(block2);
+      host2.appendChild(holder);
+      fullNav.els = changeEls2;
+      fullNav.idx = Math.min(fullNav.idx, Math.max(0, changeEls2.length - 1));
+      fullNav.scroller = scrollParentOf(changeEls2[0] ?? holder);
+      return true;
     }
     const lang = langOf(file.path);
     const stats = countChanges(file);
-    const body = h("div", { class: "svc-fullbody svc-wrap" });
+    const body = h("div", { class: "svc-fullbody" + (opts.wrap ? " svc-wrap" : "") });
     if (cached.truncated) body.appendChild(h("div", { class: "svc-file-note" }, "\u6587\u4EF6\u8F83\u5927\u4EC5\u8BFB\u53D6\u524D 400KB\uFF0C\u8D85\u51FA\u90E8\u5206\u6309\u672A\u53D8\u66F4\u5C55\u793A\u3002"));
     const rows = buildFullFileRows(file, cached.text);
     const changeEls = [];
@@ -18609,6 +19126,7 @@ ${GUEST_UI_LOOK_CSS}`;
       host2.appendChild(section);
     }
     fullNav.scroller = scrollParentOf(changeEls[0] ?? body);
+    return true;
   }
   var fileRecents = [];
   var FILE_RECENTS_MAX = 30;
@@ -19117,6 +19635,7 @@ ${GUEST_UI_LOOK_CSS}`;
     saveEditsViewState(prevSid);
     const restoredView = applyEditsViewState(sessionId);
     editsSeq++;
+    editBodySeq++;
     const cachedEdits = sessionId ? sessionEditsCache.get(sessionId) : void 0;
     editsEntries = cachedEdits ? cachedEdits.edits : null;
     editsParsed = cachedEdits ? cachedEdits.parsed : /* @__PURE__ */ new Map();

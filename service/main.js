@@ -107,20 +107,184 @@ function parseStatusXml(xml) {
   }
   return { entries, truncated };
 }
+var JOURNAL_FILE_CACHE_MAX = 24;
+var journalHeadCache = /* @__PURE__ */ new Map();
 var journalFileCache = /* @__PURE__ */ new Map();
+function summarizeEditStats(e) {
+  let added = 0;
+  let deleted = 0;
+  const diff = typeof e.diff === "string" && e.diff ? e.diff : "";
+  if (diff) {
+    const lines = diff.replace(/\r\n/g, "\n").split("\n");
+    let kind = "none";
+    let inHunk = false;
+    let hunkLines = 0;
+    for (const line of lines) {
+      if (/^Index: .+$/.test(line)) {
+        kind = "text";
+        inHunk = false;
+        hunkLines = 0;
+        continue;
+      }
+      if (/^Property changes on: .+$/.test(line)) {
+        kind = "props";
+        inHunk = false;
+        hunkLines = 0;
+        continue;
+      }
+      if (kind === "props") continue;
+      if (/^Binary files .* differ$/.test(line) && kind !== "none") {
+        kind = "binary";
+        inHunk = false;
+        continue;
+      }
+      if (/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line)) {
+        if (kind === "none") kind = "text";
+        if (kind === "text") {
+          inHunk = true;
+          hunkLines = 0;
+        }
+        continue;
+      }
+      if (kind === "text" && inHunk) {
+        if (line.startsWith("\\")) continue;
+        if (line.startsWith("+") || line.startsWith("-") || line.startsWith(" ") || line.length === 0) {
+          if (hunkLines < 3e3) {
+            hunkLines++;
+            if (line.startsWith("+")) added++;
+            else if (line.startsWith("-")) deleted++;
+          }
+        }
+      }
+    }
+    return { statAdd: added, statDel: deleted };
+  }
+  const content = typeof e.content === "string" && e.content ? e.content : "";
+  if (content && Array.isArray(e.files) && e.files.length > 0) {
+    const n = content.replace(/\r\n/g, "\n").split("\n").length;
+    return { statAdd: n * e.files.length, statDel: 0 };
+  }
+  return { statAdd: 0, statDel: 0 };
+}
+function toEditMeta(e, key) {
+  const { diff, content, title: _title, ...rest } = e;
+  void _title;
+  const { statAdd, statDel } = summarizeEditStats(e);
+  return {
+    ...rest,
+    key,
+    statAdd,
+    statDel,
+    hasDiff: typeof diff === "string" && diff.length > 0,
+    hasContent: typeof content === "string" && content.length > 0
+  };
+}
+function scanHeadFromLines(text) {
+  let head = null;
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const e = JSON.parse(line.replace(/^\uFEFF/, ""));
+      if (!head) {
+        const sid = typeof e.sessionId === "string" ? e.sessionId : "";
+        const parent = typeof e.parentId === "string" && e.parentId ? e.parentId : null;
+        head = sid ? { sid, parent } : null;
+      } else if (!head.parent) {
+        const parent = typeof e.parentId === "string" && e.parentId ? e.parentId : null;
+        if (parent) head = { sid: head.sid, parent };
+      }
+      if (head?.parent) break;
+    } catch {
+    }
+  }
+  return head;
+}
+function readJournalHead(f) {
+  const full = join(EDIT_STORE, f);
+  let st;
+  try {
+    st = statSync(full);
+  } catch {
+    journalHeadCache.delete(f);
+    journalFileCache.delete(f);
+    return null;
+  }
+  const cached = journalHeadCache.get(f);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
+  const fullCached = journalFileCache.get(f);
+  if (fullCached && fullCached.mtimeMs === st.mtimeMs && fullCached.size === st.size) {
+    const h = { mtimeMs: st.mtimeMs, size: st.size, head: fullCached.head };
+    journalHeadCache.set(f, h);
+    return h;
+  }
+  let head = null;
+  let readOk = false;
+  try {
+    const HEAD_PROBE = 65536;
+    if (st.size <= HEAD_PROBE) {
+      head = scanHeadFromLines(readFileSync(full, "utf8"));
+    } else {
+      const buf = Buffer.alloc(HEAD_PROBE);
+      const fd = openSync(full, "r");
+      let n = 0;
+      let tailText = "";
+      try {
+        n = readSync(fd, buf, 0, HEAD_PROBE, 0);
+        head = scanHeadFromLines(buf.subarray(0, n).toString("utf8"));
+        if (head && !head.parent) {
+          const tailOff = Math.max(0, st.size - HEAD_PROBE);
+          const tn = readSync(fd, buf, 0, HEAD_PROBE, tailOff);
+          tailText = buf.subarray(0, tn).toString("utf8");
+        }
+      } finally {
+        closeSync(fd);
+      }
+      if (!head) {
+        head = scanHeadFromLines(readFileSync(full, "utf8"));
+      } else if (!head.parent && tailText) {
+        const tailHead = scanHeadFromLines(tailText);
+        if (tailHead?.parent) head = { sid: head.sid, parent: tailHead.parent };
+      }
+    }
+    readOk = true;
+  } catch {
+  }
+  if (!readOk) {
+    journalHeadCache.delete(f);
+    return null;
+  }
+  const v = { mtimeMs: st.mtimeMs, size: st.size, head };
+  journalHeadCache.set(f, v);
+  return v;
+}
+function touchJournalFileCache(f, v) {
+  journalFileCache.delete(f);
+  journalFileCache.set(f, v);
+  while (journalFileCache.size > JOURNAL_FILE_CACHE_MAX) {
+    const oldest = journalFileCache.keys().next().value;
+    if (oldest === void 0) break;
+    journalFileCache.delete(oldest);
+  }
+}
 function readJournalFile(f) {
   const full = join(EDIT_STORE, f);
   let st;
   try {
     st = statSync(full);
   } catch {
+    journalHeadCache.delete(f);
     journalFileCache.delete(f);
     return null;
   }
   const cached = journalFileCache.get(f);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    touchJournalFileCache(f, cached);
+    return cached;
+  }
   let head = null;
   const entries = [];
+  const metas = [];
+  const byKey = /* @__PURE__ */ new Map();
   const seenPerFile = /* @__PURE__ */ new Set();
   let readOk = false;
   try {
@@ -136,10 +300,15 @@ function readJournalFile(f) {
           const parent = typeof e.parentId === "string" && e.parentId ? e.parentId : null;
           if (parent) head = { sid: head.sid, parent };
         }
-        const key = typeof e.callId === "string" && e.callId ? `c:${e.callId}` : `r:${entries.length}`;
+        const key = typeof e.callId === "string" && e.callId ? `c:${e.callId}` : `r:${f}:${entries.length}`;
         if (seenPerFile.has(key)) continue;
         seenPerFile.add(key);
         entries.push(e);
+        metas.push(toEditMeta(e, key));
+        byKey.set(key, {
+          diff: typeof e.diff === "string" ? e.diff : null,
+          content: typeof e.content === "string" ? e.content : null
+        });
       } catch {
       }
     }
@@ -150,11 +319,12 @@ function readJournalFile(f) {
     journalFileCache.delete(f);
     return null;
   }
-  const v = { mtimeMs: st.mtimeMs, size: st.size, head, entries };
-  journalFileCache.set(f, v);
+  const v = { mtimeMs: st.mtimeMs, size: st.size, head, entries, metas, byKey };
+  journalHeadCache.set(f, { mtimeMs: st.mtimeMs, size: st.size, head });
+  touchJournalFileCache(f, v);
   return v;
 }
-function readSessionEdits(sessionId) {
+function resolveSessionFamily(sessionId) {
   const heads = /* @__PURE__ */ new Map();
   if (existsSync(EDIT_STORE)) {
     let names = [];
@@ -163,61 +333,86 @@ function readSessionEdits(sessionId) {
     } catch {
       names = [];
     }
+    const existing = /* @__PURE__ */ new Set();
     for (const f of names) {
       if (!f.endsWith(".jsonl")) continue;
-      const parsed = readJournalFile(f);
-      if (parsed?.head) heads.set(f, parsed.head);
+      existing.add(f);
+      const h = readJournalHead(f);
+      if (h) heads.set(f, h);
+    }
+    for (const k of journalHeadCache.keys()) {
+      if (!existing.has(k)) {
+        journalHeadCache.delete(k);
+        journalFileCache.delete(k);
+      }
     }
   }
   const wanted = /* @__PURE__ */ new Set([String(sessionId)]);
   let changed = true;
   while (changed) {
     changed = false;
-    for (const { sid, parent } of heads.values()) {
-      if (parent && wanted.has(parent) && !wanted.has(sid)) {
-        wanted.add(sid);
+    for (const entry of heads.values()) {
+      const h = entry.head;
+      if (h && h.parent && wanted.has(h.parent) && !wanted.has(h.sid)) {
+        wanted.add(h.sid);
         changed = true;
       }
     }
   }
   const selfFile = `${String(sessionId).replace(/[^A-Za-z0-9._-]/g, "_")}.jsonl`;
+  const files = [];
   const statList = [];
-  for (const [f, info] of heads) {
-    if (!wanted.has(info.sid)) continue;
-    try {
-      const st = statSync(join(EDIT_STORE, f));
-      statList.push([f, st.mtimeMs, st.size]);
-    } catch {
-      continue;
-    }
+  for (const [f, entry] of heads) {
+    if (!entry.head || !wanted.has(entry.head.sid)) continue;
+    files.push(f);
+    statList.push([f, entry.mtimeMs, entry.size]);
   }
-  if (!statList.some(([f]) => f === selfFile)) {
-    try {
-      const st = statSync(join(EDIT_STORE, selfFile));
-      statList.push([selfFile, st.mtimeMs, st.size]);
-    } catch {
-    }
+  if (!files.includes(selfFile)) {
+    files.push(selfFile);
+    const selfHead = heads.get(selfFile) ?? readJournalHead(selfFile);
+    if (selfHead) statList.push([selfFile, selfHead.mtimeMs, selfHead.size]);
   }
   statList.sort((a, b) => a[0] < b[0] ? -1 : 1);
-  const fingerprint = JSON.stringify(statList);
+  return { files, fingerprint: JSON.stringify(statList) };
+}
+function readSessionEdits(sessionId, metaOnly = false, expectedFingerprint) {
+  const { files, fingerprint } = resolveSessionFamily(sessionId);
+  if (typeof expectedFingerprint === "string" && expectedFingerprint === fingerprint) {
+    return { unchanged: true, fingerprint, edits: [] };
+  }
   const out = [];
   const seen = /* @__PURE__ */ new Set();
-  const readOne = (f) => {
+  for (const f of files) {
     const parsed = readJournalFile(f);
-    if (!parsed) return;
-    for (const e of parsed.entries) {
-      const key = typeof e.callId === "string" && e.callId ? `c:${e.callId}` : `r:${f}:${out.length}`;
+    if (!parsed) continue;
+    const list = metaOnly ? parsed.metas : parsed.entries;
+    for (let i = 0; i < list.length; i++) {
+      const m = parsed.metas[i];
+      const key = String(m.key ?? `r:${f}:${i}`);
       if (seen.has(key)) continue;
       seen.add(key);
-      out.push(e);
+      out.push(list[i]);
     }
-  };
-  for (const [f, info] of heads) {
-    if (wanted.has(info.sid)) readOne(f);
   }
-  readOne(selfFile);
   out.sort((a, b) => Number(b.ts ?? 0) - Number(a.ts ?? 0));
-  return { edits: out.slice(0, 200), fingerprint };
+  return { edits: metaOnly ? out : out.slice(0, 200), fingerprint };
+}
+function readEditBodies(sessionId, keys) {
+  const { files } = resolveSessionFamily(sessionId);
+  const want = new Set(keys);
+  const bodies = {};
+  if (want.size === 0) return bodies;
+  for (const f of files) {
+    const parsed = readJournalFile(f);
+    if (!parsed) continue;
+    for (const k of want) {
+      if (bodies[k] !== void 0) continue;
+      const b = parsed.byKey.get(k);
+      if (b) bodies[k] = b;
+    }
+    if (Object.keys(bodies).length >= want.size) break;
+  }
+  return bodies;
 }
 var fontsCache = null;
 var cleanFontName = (name) => {
@@ -353,11 +548,25 @@ var route = async (method, path, body) => {
     }
     const sessionId = String(input.sessionId ?? "");
     if (!sessionId) return { error: "sessionId required" };
-    const { edits, fingerprint } = readSessionEdits(sessionId);
-    if (typeof input.fingerprint === "string" && input.fingerprint === fingerprint) {
-      return { unchanged: true, fingerprint, edits: [] };
-    }
+    const metaOnly = input.metaOnly === true;
+    const expectedFp = typeof input.fingerprint === "string" ? input.fingerprint : void 0;
+    const { edits, fingerprint, unchanged } = readSessionEdits(sessionId, metaOnly, expectedFp);
+    if (unchanged) return { unchanged: true, fingerprint, edits: [] };
     return { sessionId, edits, fingerprint };
+  }
+  if (method === "POST" && path === "/edit-bodies") {
+    let input = {};
+    try {
+      input = JSON.parse(body || "{}");
+    } catch {
+      return { error: "bad json body" };
+    }
+    const sessionId = String(input.sessionId ?? "");
+    if (!sessionId) return { error: "sessionId required" };
+    const rawKeys = Array.isArray(input.keys) ? input.keys.slice(0, 500) : [];
+    const keys = rawKeys.map((k) => String(k ?? "")).filter(Boolean);
+    const bodies = readEditBodies(sessionId, keys);
+    return { ok: true, bodies };
   }
   if (method === "POST" && path === "/tags") {
     let input = {};
@@ -486,6 +695,7 @@ var route = async (method, path, body) => {
         }
       }
       const esCandidates = [
+        "es.exe",
         process.env.ProgramFiles ? join(process.env.ProgramFiles, "Everything", "es.exe") : "",
         process.env["ProgramFiles(x86)"] ? join(process.env["ProgramFiles(x86)"], "Everything", "es.exe") : "",
         process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "Everything", "es.exe") : "",

@@ -655,7 +655,7 @@ var route = async (method, path, body) => {
         return { error: "\u6587\u4EF6\u4E0D\u5B58\u5728\uFF1A" + p };
       }
       if (!info.isFile()) return { error: "\u4E0D\u662F\u6587\u4EF6\uFF1A" + p };
-      if (/\.(exe|bat|cmd|com|msi|msp|mst|scr|pif|lnk|url|scf|hta|vbs|vbe|js|jse|wsf|wsh|ps1|psm1|psd1|cpl|reg|inf|gadget|jar|jnlp|application|diagcab)$/i.test(p)) {
+      if (/\.(exe|bat|cmd|com|msi|msp|mst|scr|pif|lnk|url|scf|hta|vbs|vbe|js|jse|wsf|wsh|ps1|psm1|psd1|cpl|reg|inf|gadget|jar|jnlp|application|diagcab|chm|docm|xlsm|pptm|appx|msix)$/i.test(p)) {
         return { error: "\u51FA\u4E8E\u5B89\u5168\u8003\u8651\u4E0D\u6253\u5F00\u53EF\u6267\u884C/\u811A\u672C\u7C7B\u6587\u4EF6\uFF1A" + p };
       }
       let child;

@@ -684,7 +684,7 @@ const route = async (method: string, path: string, body: string): Promise<Record
       if (!info.isFile()) return { error: "不是文件：" + p };
       // 可执行/脚本类一律拒绝（rundll32 FileProtocolHandler 等价 ShellExecute，会直接执行；
       // AI 可被诱导落一个伪装成文本的脚本，用户以为是普通文件点开即执行）
-      if (/\.(exe|bat|cmd|com|msi|msp|mst|scr|pif|lnk|url|scf|hta|vbs|vbe|js|jse|wsf|wsh|ps1|psm1|psd1|cpl|reg|inf|gadget|jar|jnlp|application|diagcab)$/i.test(p)) {
+      if (/\.(exe|bat|cmd|com|msi|msp|mst|scr|pif|lnk|url|scf|hta|vbs|vbe|js|jse|wsf|wsh|ps1|psm1|psd1|cpl|reg|inf|gadget|jar|jnlp|application|diagcab|chm|docm|xlsm|pptm|appx|msix)$/i.test(p)) {
         return { error: "出于安全考虑不打开可执行/脚本类文件：" + p };
       }
       let child: ReturnType<typeof spawn>;

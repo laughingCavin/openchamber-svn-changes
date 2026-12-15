@@ -17101,6 +17101,7 @@ ${GUEST_UI_LOOK_CSS}`;
   var pendingRightScroll = null;
   var pendingSelectedCallId = null;
   var pendingWcLeftScroll = null;
+  var pendingWcRightScroll = null;
   var editsActiveFile = 0;
   var editsParsed = /* @__PURE__ */ new Map();
   var sessionEditsCache = /* @__PURE__ */ new Map();
@@ -17118,6 +17119,7 @@ ${GUEST_UI_LOOK_CSS}`;
   var wcScanSeq = 0;
   var wcDiffSeq = 0;
   var wcSelected = null;
+  var wcDiffPending = null;
   var wcFilter = "";
   var wcGroupBy = "type";
   var wcTypeFilter = "all";
@@ -17599,6 +17601,7 @@ ${GUEST_UI_LOOK_CSS}`;
     editsLeft.querySelectorAll(".svc-card.svc-on").forEach((n) => n.classList.remove("svc-on"));
     editsLeft.querySelector(`.svc-card[data-i="${i}"]`)?.classList.add("svc-on");
     paintEditsRight();
+    trackViewStateChange(sessionId, true);
   }
   function selectWc(path) {
     wcSelected = path;
@@ -17606,18 +17609,35 @@ ${GUEST_UI_LOOK_CSS}`;
     wcLeft.querySelectorAll(".svc-card.svc-on").forEach((n) => n.classList.remove("svc-on"));
     const k = wcEntries ? wcEntries.findIndex((en) => en.path === path) : -1;
     if (k >= 0) wcLeft.querySelector(`.svc-card[data-k="${k}"]`)?.classList.add("svc-on");
+    trackViewStateChange(sessionId, true);
   }
   function fetchEdits() {
     if (!sessionId) return Promise.resolve([]);
     return svc("/session-edits", { sessionId, metaOnly: true }).then((r) => r.edits ?? [], () => []);
   }
-  function saveEditsViewState(sid) {
+  var viewStatePersistTimers = /* @__PURE__ */ new Map();
+  function persistViewState(sid) {
     if (!sid) return;
+    const st = editViewStates.get(sid);
+    if (!st) return;
+    const t = viewStatePersistTimers.get(sid);
+    if (t) clearTimeout(t);
+    viewStatePersistTimers.set(sid, setTimeout(() => {
+      viewStatePersistTimers.delete(sid);
+      void svc("/pref", { key: `viewState:${sid}`, value: JSON.stringify(st) }).catch(() => {
+      });
+    }, 600));
+  }
+  function captureLiveViewState(sid) {
+    if (!sid) return null;
+    const prev = editViewStates.get(sid);
     const body = editsLeft.querySelector(".svc-panel-body");
     const detail = editsRight.querySelector(".svc-detail");
     const wcBodyEl = wcLeft.querySelector(".svc-panel-body");
-    const st = {
-      view: activeView === "settings" ? preSettingsView : activeView,
+    const wcDetail = wcRight.querySelector(".svc-detail");
+    const visible = activeView === "settings" ? preSettingsView : activeView;
+    return {
+      view: visible,
       // 设置页不算业务视图，保存离开前的页签
       filter: editsFilter,
       groupBy: editsGroupBy,
@@ -17627,21 +17647,153 @@ ${GUEST_UI_LOOK_CSS}`;
       selected: editsSelected,
       selectedCallId: editsSelected != null && editsEntries?.[editsSelected] ? String(editsEntries[editsSelected].callId ?? "") : null,
       fileKey: fileSelKey,
+      fileRoundCallId,
       turnKey: turnSelKey,
-      leftScroll: body ? body.scrollTop : 0,
-      rightScroll: detail ? detail.scrollTop : 0,
+      leftScroll: visible === "edits" && body ? body.scrollTop : prev?.leftScroll ?? 0,
+      rightScroll: visible === "edits" && detail ? detail.scrollTop : prev?.rightScroll ?? 0,
       wcSelected,
       wcFilter,
       wcGroupBy,
       wcTypeFilter,
       wcActiveFile,
-      wcLeftScroll: wcBodyEl ? wcBodyEl.scrollTop : 0
+      wcLeftScroll: visible === "wc" && wcBodyEl ? wcBodyEl.scrollTop : prev?.wcLeftScroll ?? 0
     };
+  }
+  function trackViewStateChange(sid, immediate = false) {
+    if (!sid || activeView === "settings") return;
+    const st = captureLiveViewState(sid);
+    if (!st) return;
     editViewStates.set(sid, st);
     if (editViewStates.size > EDIT_VIEW_STATES_MAX) {
       const oldest = editViewStates.keys().next().value;
-      if (oldest !== void 0) editViewStates.delete(oldest);
+      if (oldest !== void 0 && oldest !== sid) {
+        editViewStates.delete(oldest);
+        void svc("/pref", { key: `viewState:${oldest}`, value: null }).catch(() => {
+        });
+      }
     }
+    if (immediate) {
+      if (viewStateRestoring.has(sid)) return;
+      const t = viewStatePersistTimers.get(sid);
+      if (t) {
+        clearTimeout(t);
+        viewStatePersistTimers.delete(sid);
+      }
+      void svc("/pref", { key: `viewState:${sid}`, value: JSON.stringify(st) }).catch(() => {
+      });
+      return;
+    }
+    persistViewState(sid);
+  }
+  function sanitizeViewState(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const o = raw;
+    const views = ["edits", "wc", "file"];
+    const groupBys = ["time", "type", "file", "turn"];
+    const editTypes = ["all", "edit", "add", "del", "other"];
+    const dates = ["all", "today", "yesterday", "older"];
+    const scopes = ["all", "inproject"];
+    const wcGroupBys = ["type", "dir", "tree"];
+    const wcTypes = ["all", "modified", "added", "deleted", "replaced", "conflicted", "unversioned"];
+    const num = (v2, fallback = 0) => typeof v2 === "number" && Number.isFinite(v2) && v2 >= 0 ? v2 : fallback;
+    const sOrNull = (v2) => typeof v2 === "string" && v2 ? v2 : null;
+    return {
+      view: pickStr(o.view, views, "edits"),
+      filter: typeof o.filter === "string" ? o.filter : "",
+      groupBy: pickStr(o.groupBy, groupBys, "time"),
+      typeFilter: pickStr(o.typeFilter, editTypes, "all"),
+      dateFilter: pickStr(o.dateFilter, dates, "all"),
+      scopeFilter: pickStr(o.scopeFilter, scopes, "all"),
+      selected: typeof o.selected === "number" && Number.isFinite(o.selected) && o.selected >= 0 ? o.selected : null,
+      selectedCallId: sOrNull(o.selectedCallId),
+      fileKey: sOrNull(o.fileKey),
+      fileRoundCallId: sOrNull(o.fileRoundCallId),
+      turnKey: sOrNull(o.turnKey),
+      leftScroll: num(o.leftScroll),
+      rightScroll: num(o.rightScroll),
+      wcSelected: sOrNull(o.wcSelected),
+      wcFilter: typeof o.wcFilter === "string" ? o.wcFilter : "",
+      wcGroupBy: pickStr(o.wcGroupBy, wcGroupBys, "type"),
+      wcTypeFilter: pickStr(o.wcTypeFilter, wcTypes, "all"),
+      wcActiveFile: num(o.wcActiveFile),
+      wcLeftScroll: num(o.wcLeftScroll)
+    };
+  }
+  function pickStr(v2, allowed, fallback) {
+    return typeof v2 === "string" && allowed.includes(v2) ? v2 : fallback;
+  }
+  var viewStateTrackTimer = null;
+  function trackViewStateScroll() {
+    if (viewStateTrackTimer) return;
+    viewStateTrackTimer = setTimeout(() => {
+      viewStateTrackTimer = null;
+      trackViewStateChange(sessionId);
+    }, 500);
+  }
+  function hookViewStateTracking() {
+    const hook = (rootEl) => {
+      rootEl.addEventListener("scroll", (e) => {
+        const t = e.target;
+        if (t && (t.classList?.contains("svc-panel-body") || t.classList?.contains("svc-detail"))) trackViewStateScroll();
+      }, true);
+    };
+    hook(editsLeft);
+    hook(editsRight);
+    hook(wcLeft);
+    hook(wcRight);
+    hook(fileLeft);
+    hook(fileRight);
+  }
+  function saveEditsViewState(sid) {
+    if (!sid) return;
+    const st = captureLiveViewState(sid);
+    if (!st) return;
+    editViewStates.set(sid, st);
+    if (editViewStates.size > EDIT_VIEW_STATES_MAX) {
+      const oldest = editViewStates.keys().next().value;
+      if (oldest !== void 0 && oldest !== sid) {
+        editViewStates.delete(oldest);
+        void svc("/pref", { key: `viewState:${oldest}`, value: null }).catch(() => {
+        });
+      }
+    }
+    if (viewStateRestoring.has(sid)) return;
+    const t = viewStatePersistTimers.get(sid);
+    if (t) {
+      clearTimeout(t);
+      viewStatePersistTimers.delete(sid);
+    }
+    void svc("/pref", { key: `viewState:${sid}`, value: JSON.stringify(st) }).catch(() => {
+    });
+  }
+  var viewStateRestoreSeq = 0;
+  var viewStateRestoring = /* @__PURE__ */ new Set();
+  async function restoreViewStateFromPref(sid) {
+    const seq = ++viewStateRestoreSeq;
+    const memView = applyEditsViewState(sid);
+    if (!sid || editViewStates.has(sid)) return memView;
+    viewStateRestoring.add(sid);
+    try {
+      const r = await svc("/pref", { key: `viewState:${sid}` });
+      viewStateRestoring.delete(sid);
+      if (seq !== viewStateRestoreSeq || sid !== sessionId) return memView;
+      let raw = r.value;
+      if (typeof raw === "string") {
+        try {
+          raw = JSON.parse(raw);
+        } catch {
+          raw = null;
+        }
+      }
+      const st = sanitizeViewState(raw);
+      if (st) {
+        editViewStates.set(sid, st);
+        return applyEditsViewState(sid);
+      }
+    } catch {
+      viewStateRestoring.delete(sid);
+    }
+    return memView;
   }
   function applyEditsViewState(sid) {
     const st = sid ? editViewStates.get(sid) : void 0;
@@ -17653,11 +17805,21 @@ ${GUEST_UI_LOOK_CSS}`;
     editsScopeFilter = st?.scopeFilter ?? "all";
     editsSelected = st?.selected ?? null;
     fileSelKey = st?.fileKey ?? null;
+    fileRoundCallId = st?.fileRoundCallId ?? null;
     turnSelKey = st?.turnKey ?? null;
     editsActiveFile = 0;
     pendingSelectedCallId = st?.selectedCallId ?? null;
     pendingLeftScroll = st ? st.leftScroll : null;
-    pendingRightScroll = st ? st.rightScroll : null;
+    if (view === "edits") {
+      pendingRightScroll = st ? st.rightScroll : null;
+      pendingWcRightScroll = null;
+    } else if (view === "wc") {
+      pendingWcRightScroll = st ? st.rightScroll : null;
+      pendingRightScroll = null;
+    } else {
+      pendingRightScroll = null;
+      pendingWcRightScroll = null;
+    }
     wcSelected = st?.wcSelected ?? null;
     wcFilter = st?.wcFilter ?? "";
     wcGroupBy = st?.wcGroupBy ?? "type";
@@ -17852,27 +18014,32 @@ ${GUEST_UI_LOOK_CSS}`;
       paintEditsLeft();
       if (editsGroupBy === "file") paintEditsFileRight();
       else if (editsGroupBy === "turn") paintEditsTurnRight();
+      trackViewStateChange(sessionId, true);
     };
     seg(bar, [
       { label: "\u6309\u65F6\u95F4", on: editsGroupBy === "time", onClick: () => {
         editsGroupBy = "time";
         paintEditsLeft();
         paintEditsRight();
+        trackViewStateChange(sessionId, true);
       } },
       { label: "\u6309\u7C7B\u578B", on: editsGroupBy === "type", onClick: () => {
         editsGroupBy = "type";
         paintEditsLeft();
         paintEditsRight();
+        trackViewStateChange(sessionId, true);
       } },
       { label: "\u6309\u6587\u4EF6", on: editsGroupBy === "file", onClick: () => {
         editsGroupBy = "file";
         paintEditsLeft();
         paintEditsRight();
+        trackViewStateChange(sessionId, true);
       } },
       { label: "\u6309\u8F6E\u6B21", on: editsGroupBy === "turn", onClick: () => {
         editsGroupBy = "turn";
         paintEditsLeft();
         paintEditsRight();
+        trackViewStateChange(sessionId, true);
       } }
     ]);
     seg(bar, [
@@ -17999,6 +18166,7 @@ ${GUEST_UI_LOOK_CSS}`;
             editsSelected = null;
             paintEditsBody();
             paintEditsFileRight();
+            trackViewStateChange(sessionId, true);
           } },
           h(
             "div",
@@ -18052,6 +18220,7 @@ ${GUEST_UI_LOOK_CSS}`;
             editsActiveFile = 0;
             paintEditsBody();
             paintEditsTurnRight();
+            trackViewStateChange(sessionId, true);
           } },
           h(
             "div",
@@ -18391,6 +18560,7 @@ ${GUEST_UI_LOOK_CSS}`;
     const pickRound = (pos) => {
       fileRoundCallId = String(edits[rounds[pos]].callId ?? "");
       paintEditsFileRight();
+      trackViewStateChange(sessionId);
     };
     const bar = h("div", { class: "svc-toolbar" });
     bar.appendChild(makeSearchSelect({ ...curLabel, title: curLabel.label }, labels, pickRound));
@@ -18502,6 +18672,7 @@ ${GUEST_UI_LOOK_CSS}`;
     wcEntries = null;
     wcError = null;
     wcSelected = null;
+    wcDiffPending = null;
     wcScanSeq++;
     wcDiffSeq++;
     wcParsed.clear();
@@ -18514,7 +18685,7 @@ ${GUEST_UI_LOOK_CSS}`;
     const seq = ++wcScanSeq;
     wcState = "loading";
     const want = wcSelected;
-    wcSelected = null;
+    wcDiffPending = want;
     paintWcLeft();
     paintWcRight();
     const edits = await fetchEdits();
@@ -18540,16 +18711,19 @@ ${GUEST_UI_LOOK_CSS}`;
       wcError = null;
       wcEntries = [];
       wcTruncated = false;
+      wcDiffPending = null;
       paintWcLeft();
       return;
     }
     void svc("/svn-status", { directory: wcDir, targets }).then((r) => {
       if (seq !== wcScanSeq) return;
       wcState = "ready";
+      wcDiffPending = null;
       if (r.error) {
         wcError = r.error;
         dbg("wc-scan-error", { error: r.error });
         wcEntries = null;
+        paintWcLeft();
       } else {
         wcError = null;
         wcEntries = r.entries ?? [];
@@ -18562,13 +18736,14 @@ ${GUEST_UI_LOOK_CSS}`;
       if (seq !== wcScanSeq) return;
       wcState = "ready";
       wcError = String(e?.message ?? e);
+      wcDiffPending = null;
       dbg("wc-scan-error", { error: wcError });
       paintWcLeft();
     });
   }
-  var WC_KIND_LABEL = { modified: "\u4FEE\u6539", added: "\u65B0\u589E", deleted: "\u5220\u9664", replaced: "\u66FF\u6362", conflicted: "\u51B2\u7A81" };
+  var WC_KIND_LABEL = { modified: "\u4FEE\u6539", added: "\u65B0\u589E", deleted: "\u5220\u9664", replaced: "\u66FF\u6362", conflicted: "\u51B2\u7A81", unversioned: "\u672A\u53D7\u63A7" };
   function normWcKind(item) {
-    if (item === "unversioned") return "added";
+    if (item === "unversioned") return "unversioned";
     if (item === "missing") return "deleted";
     if (item === "modified" || item === "added" || item === "deleted" || item === "replaced" || item === "conflicted") return item;
     return "modified";
@@ -18628,6 +18803,7 @@ ${GUEST_UI_LOOK_CSS}`;
     const refilter = (apply) => {
       apply();
       paintWcLeft();
+      trackViewStateChange(sessionId, true);
     };
     seg(bar, [
       { label: "\u6309\u7C7B\u578B", on: wcGroupBy === "type", onClick: () => refilter(() => {
@@ -18655,6 +18831,11 @@ ${GUEST_UI_LOOK_CSS}`;
         wcTypeFilter = "deleted";
       }) }
     ];
+    if (presentKinds.has("unversioned") || wcTypeFilter === "unversioned") {
+      filterItems.push({ label: "\u672A\u53D7\u63A7", on: wcTypeFilter === "unversioned", onClick: () => refilter(() => {
+        wcTypeFilter = "unversioned";
+      }) });
+    }
     if (presentKinds.has("replaced") || wcTypeFilter === "replaced") {
       filterItems.push({ label: "\u66FF\u6362", on: wcTypeFilter === "replaced", onClick: () => refilter(() => {
         wcTypeFilter = "replaced";
@@ -18805,7 +18986,7 @@ ${GUEST_UI_LOOK_CSS}`;
       }
       groupedCards(body, "wc-dir", groups, paintWcBody, forceExpand, defaultExpandAll);
     } else {
-      const order = ["modified", "added", "deleted", "replaced", "conflicted"];
+      const order = ["modified", "added", "unversioned", "deleted", "replaced", "conflicted"];
       const groups = [];
       for (const item of order) {
         const cards = [];
@@ -18929,14 +19110,17 @@ ${GUEST_UI_LOOK_CSS}`;
     });
   }
   function paintWcRight() {
-    if (!wcSelected || wcDiffLoading) {
+    if (!wcSelected && !wcDiffPending || wcDiffLoading) {
       detailNav = null;
       const { body } = rightPanel(wcRight);
-      body.appendChild(h("div", { class: "svc-empty" }, wcSelected ? "svn diff\u2026" : editsLayout === "bottom" || document.body.classList.contains("svc-narrow") ? "\u626B\u63CF\u540E\u5728\u4E0A\u65B9\u9009\u62E9\u4E00\u4E2A\u6587\u4EF6\uFF0C\u8FD9\u91CC\u663E\u793A\u5B83\u5DE5\u4F5C\u526F\u672C vs BASE \u7684 diff" : "\u626B\u63CF\u540E\u5728\u5DE6\u4FA7\u9009\u62E9\u4E00\u4E2A\u6587\u4EF6\uFF0C\u8FD9\u91CC\u663E\u793A\u5B83\u5DE5\u4F5C\u526F\u672C vs BASE \u7684 diff"));
+      body.appendChild(h("div", { class: "svc-empty" }, wcSelected || wcDiffPending ? "svn diff\u2026" : editsLayout === "bottom" || document.body.classList.contains("svc-narrow") ? "\u626B\u63CF\u540E\u5728\u4E0A\u65B9\u9009\u62E9\u4E00\u4E2A\u6587\u4EF6\uFF0C\u8FD9\u91CC\u663E\u793A\u5B83\u5DE5\u4F5C\u526F\u672C vs BASE \u7684 diff" : "\u626B\u63CF\u540E\u5728\u5DE6\u4FA7\u9009\u62E9\u4E00\u4E2A\u6587\u4EF6\uFF0C\u8FD9\u91CC\u663E\u793A\u5B83\u5DE5\u4F5C\u526F\u672C vs BASE \u7684 diff"));
       return;
     }
     const files = wcParsed.get(wcSelected) ?? [];
     const err = wcErrors.get(wcSelected);
+    const swap = pendingRightScroll;
+    pendingRightScroll = pendingWcRightScroll;
+    pendingWcRightScroll = null;
     paintDetail(wcRight, {
       title: `${relTo(wcSelected, wcDir)} \xB7 \u5DE5\u4F5C\u526F\u672C vs BASE`,
       files,
@@ -18951,6 +19135,8 @@ ${GUEST_UI_LOOK_CSS}`;
       fullNav.autoJumped = false;
       paintWcRight();
     });
+    pendingWcRightScroll = pendingRightScroll;
+    pendingRightScroll = swap;
   }
   var SCOPE_TEXT = "\u300CAI \u6BCF\u6B21\u6539\u52A8\u300D\u4EC5\u663E\u793A\u5F53\u524D\u4F1A\u8BDD\uFF08\u542B\u5176\u5B50\u4EE3\u7406\uFF09\u7684\u8BB0\u5F55\uFF0C\u4E0E\u5176\u4ED6\u4F1A\u8BDD\u5B8C\u5168\u9694\u79BB\uFF1B\u300C\u5DE5\u4F5C\u526F\u672C\u300D\u662F\u6574\u4E2A\u9879\u76EE\u7684 svn \u89C6\u89D2\uFF0C\u5929\u7136\u5305\u542B\u6240\u6709\u4F1A\u8BDD\u4E0E\u4EBA\u5DE5\u6539\u52A8\uFF0C\u9700\u624B\u52A8\u89E6\u53D1\u3002";
   var headerDirEl = null;
@@ -19822,6 +20008,7 @@ ${GUEST_UI_LOOK_CSS}`;
     root.appendChild(wcWrap);
     root.appendChild(fileWrap);
     root.appendChild(settingsWrap);
+    hookViewStateTracking();
     applyWidths();
     void loadPrefs();
     if (!editsPollTimer) editsPollTimer = setInterval(pollEdits, 5e3);
@@ -19832,11 +20019,13 @@ ${GUEST_UI_LOOK_CSS}`;
         const v2 = next === "wc" || next === "file" ? next : "edits";
         dbg("tab-change", { view: v2 });
         showView(v2);
+        trackViewStateChange(sessionId, true);
       }
     });
   }
   function showView(view) {
     activeView = view;
+    trackViewStateChange(sessionId, true);
     if (view !== "settings") tabs?.update({ activeId: view });
     editsWrap.style.display = view === "edits" ? "" : "none";
     wcWrap.style.display = view === "wc" ? "" : "none";
@@ -19943,46 +20132,61 @@ ${GUEST_UI_LOOK_CSS}`;
       if (!mounted) {
         buildChrome();
         mounted = true;
-      } else if (contextChanged) switchSessionContext(prevSid);
-      let p = item.path;
-      if (!/^[A-Za-z]:[\\/]/.test(p) && dir) p = dir.replace(/[\\/]+$/, "") + "\\" + p.replace(/\//g, "\\").replace(/^[\\/]+/, "");
-      if (dir) {
-        wcDir = dir;
+        void restoreViewStateFromPref(sessionId).then(() => {
+          let p2 = item.path;
+          if (!/^[A-Za-z]:[\\/]/.test(p2) && dir) p2 = dir.replace(/[\\/]+$/, "") + "\\" + p2.replace(/\//g, "\\").replace(/^[\\/]+/, "");
+          if (dir) {
+            wcDir = dir;
+          }
+          showView("wc");
+          void openWcFileDiff(p2);
+        });
+        return;
       }
-      showView("wc");
-      void openWcFileDiff(p);
+      void switchSessionContext(prevSid).then(() => {
+        let p2 = item.path;
+        if (!/^[A-Za-z]:[\\/]/.test(p2) && dir) p2 = dir.replace(/[\\/]+$/, "") + "\\" + p2.replace(/\//g, "\\").replace(/^[\\/]+/, "");
+        if (dir) {
+          wcDir = dir;
+        }
+        showView("wc");
+        void openWcFileDiff(p2);
+      });
       return;
     }
     if (!mounted) {
       buildChrome();
       mounted = true;
-      const restoredView2 = applyEditsViewState(sessionId);
       if (dir) wcDir = dir;
-      showView(restoredView2);
-      if (restoredView2 === "edits") loadEdits();
+      void restoreViewStateFromPref(sessionId).then((restoredView) => {
+        showView(restoredView);
+        if (restoredView === "edits") loadEdits();
+        else if (restoredView === "wc" && wcState === "idle" && wcDir && sessionId) void scanWcSession();
+      });
       return;
     }
-    const restoredView = switchSessionContext(prevSid);
-    showView(restoredView);
-    if (restoredView === "edits") loadEdits();
+    void switchSessionContext(prevSid).then((restoredView) => {
+      showView(restoredView);
+      if (restoredView === "edits") loadEdits();
+      else if (restoredView === "wc" && wcState === "idle" && wcDir && sessionId) void scanWcSession();
+    });
   });
   function switchSessionContext(prevSid) {
     saveEditsViewState(prevSid);
-    const restoredView = applyEditsViewState(sessionId);
+    resetWcData();
+    const restored = restoreViewStateFromPref(sessionId);
     editsSeq++;
     editBodySeq++;
     const cachedEdits = sessionId ? sessionEditsCache.get(sessionId) : void 0;
     editsEntries = cachedEdits ? cachedEdits.edits : null;
     editsParsed = cachedEdits ? cachedEdits.parsed : /* @__PURE__ */ new Map();
     editsLoading = false;
-    resetWcData();
     wcDir = dir;
     fileRoundsFor = null;
-    fileRoundCallId = null;
     void loadFileRecents().then(() => {
       if (activeView === "file") paintFileResults();
     });
-    return restoredView;
+    return restored;
   }
 })();
 /*! Bundled license information:

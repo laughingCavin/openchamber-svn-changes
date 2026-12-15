@@ -934,7 +934,10 @@ let editsScopeFilter: "all" | "inproject" = "all";
 let fileSelKey: string | null = null; // 按文件分组模式下当前选中的文件（解析后的绝对路径）
 let turnSelKey: string | null = null; // 按轮次分组模式下当前选中的回合
 let editsPollTimer: ReturnType<typeof setInterval> | null = null;
-// 会话间视图状态快照：切走保存、切回恢复（内存保留最近 12 个会话）
+// 会话间视图状态快照：内存保留最近 12 个会话（iframe 存活期内快速切换秒恢复），
+// 同时整包持久化到 /pref（键带会话号）——宿主会按需回收/重建面板 iframe，重建后内存 Map 清空，
+// 只靠内存会导致"切走再切回状态全丢"（实测复现）；持久化层让重建后的首次 onReady 也能恢复原样。
+// 恢复优先级：内存快照（最新，含未及落盘的滚动位置）> /pref 持久化 > 默认值
 type EditViewState = {
   view: "edits" | "wc" | "file";  // 该会话离开时所在的页签
   filter: string;
@@ -945,13 +948,14 @@ type EditViewState = {
   selected: number | null;        // 记录模式选中的索引（数据重载后按 selectedCallId 重新锚定）
   selectedCallId: string | null;
   fileKey: string | null;         // 文件模式选中的文件
+  fileRoundCallId: string | null; // 文件模式选中的轮次（callId 锚定，六审 R3）
   turnKey: string | null;         // 轮次模式选中的回合
   leftScroll: number;
   rightScroll: number;
   wcSelected: string | null;      // 工作副本页签选中的文件
   wcFilter: string;
   wcGroupBy: "type" | "dir" | "tree";
-  wcTypeFilter: "all" | "modified" | "added" | "deleted" | "replaced" | "conflicted";
+  wcTypeFilter: "all" | "modified" | "added" | "deleted" | "replaced" | "conflicted" | "unversioned";
   wcActiveFile: number;
   wcLeftScroll: number;
 };
@@ -961,6 +965,7 @@ let pendingLeftScroll: number | null = null;   // 会话恢复时待消费的滚
 let pendingRightScroll: number | null = null;
 let pendingSelectedCallId: string | null = null;
 let pendingWcLeftScroll: number | null = null;
+let pendingWcRightScroll: number | null = null; // wc 视图右栏（.svc-detail）待恢复滚动，与 edits 的 pendingRightScroll 隔离
 let editsActiveFile = 0;
 let editsParsed = new Map<number, File[]>(); // 随会话缓存整体切换（sessionEditsCache.parsed）
 // 按会话缓存 journal 拉取结果（指纹命中即复用，切换会话秒开）
@@ -984,9 +989,10 @@ let wcError: string | null = null;
 let wcScanSeq = 0; // 工作副本扫描专用序号
 let wcDiffSeq = 0; // 单文件 diff 专用序号（与扫描分离，互不判过期）
 let wcSelected: string | null = null; // path
+let wcDiffPending: string | null = null; // 扫描期间挂起的选中文件（恢复值），扫描完成后由 want 链路重新拉取 diff
 let wcFilter = "";
 let wcGroupBy: "type" | "dir" | "tree" = "type";
-let wcTypeFilter: "all" | "modified" | "added" | "deleted" | "replaced" | "conflicted" = "all";
+let wcTypeFilter: "all" | "modified" | "added" | "deleted" | "replaced" | "conflicted" | "unversioned" = "all";
 let wcActiveFile = 0;
 const wcParsed = new Map<string, File[]>();
 const wcErrors = new Map<string, string>();
@@ -1393,12 +1399,14 @@ function selectEdit(i: number) {
   editsLeft.querySelectorAll(".svc-card.svc-on").forEach((n) => n.classList.remove("svc-on"));
   editsLeft.querySelector(`.svc-card[data-i="${i}"]`)?.classList.add("svc-on");
   paintEditsRight();
+  trackViewStateChange(sessionId, true); // 选中变化立即落盘（防止 iframe 被回收时丢选中）
 }
 function selectWc(path: string) {
   wcSelected = path; wcActiveFile = 0;
   wcLeft.querySelectorAll(".svc-card.svc-on").forEach((n) => n.classList.remove("svc-on"));
   const k = wcEntries ? wcEntries.findIndex((en) => en.path === path) : -1;
   if (k >= 0) wcLeft.querySelector(`.svc-card[data-k="${k}"]`)?.classList.add("svc-on");
+  trackViewStateChange(sessionId, true); // 同上：选中工作副本文件立即落盘
 }
 
 // 拉取当前会话（含子代理）的 journal 元数据（供工作副本"会话改动"扫描复用；失败返回空）
@@ -1408,13 +1416,36 @@ function fetchEdits(): Promise<AnyRecord[]> {
 }
 
 // ---------- 会话间视图状态（切走保存、切回恢复） ----------
-function saveEditsViewState(sid: string | null) {
+// 会话视图状态的 /pref 持久化（键 = `viewState:<sid>`）；与内存 Map 双写双读。
+// 关键：保存时机不能只靠 switchSessionContext——宿主可能在任何时刻回收 iframe（页签关闭/应用退出），
+// 没有任何回调机会。因此持续追踪"当前会话的可保存状态"（captureLiveViewState），在
+// ①会话切换 ②页签/过滤/选中/分组变化 ③滚动（节流）时刷新内存快照并 debounce 落盘，
+// 保证任意时刻磁盘上都有一份尽量新的快照，iframe 被杀也能恢复。
+const viewStatePersistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+function persistViewState(sid: string | null) {
   if (!sid) return;
+  const st = editViewStates.get(sid);
+  if (!st) return;
+  const t = viewStatePersistTimers.get(sid);
+  if (t) clearTimeout(t);
+  viewStatePersistTimers.set(sid, setTimeout(() => {
+    viewStatePersistTimers.delete(sid);
+    void svc("/pref", { key: `viewState:${sid}`, value: JSON.stringify(st) }).catch(() => {});
+  }, 600));
+}
+// 采集当前活跃会话的即时视图状态（DOM 滚动位置 + 模块级过滤/选中），不落 DOM 重绘。
+// 只采当前可见页签（activeView）对应容器的滚动：隐藏页签的 scrollTop 读出来恒为 0，
+// 无条件采集会把其他页签已保存的滚动位置覆盖成 0（六审 R5）——隐藏页签沿用内存快照旧值
+function captureLiveViewState(sid: string | null): EditViewState | null {
+  if (!sid) return null;
+  const prev = editViewStates.get(sid);
   const body = editsLeft.querySelector(".svc-panel-body") as HTMLElement | null;
   const detail = editsRight.querySelector(".svc-detail") as HTMLElement | null;
   const wcBodyEl = wcLeft.querySelector(".svc-panel-body") as HTMLElement | null;
-  const st: EditViewState = {
-    view: activeView === "settings" ? preSettingsView : activeView, // 设置页不算业务视图，保存离开前的页签
+  const wcDetail = wcRight.querySelector(".svc-detail") as HTMLElement | null;
+  const visible = activeView === "settings" ? preSettingsView : activeView;
+  return {
+    view: visible, // 设置页不算业务视图，保存离开前的页签
     filter: editsFilter,
     groupBy: editsGroupBy,
     typeFilter: editsTypeFilter,
@@ -1423,21 +1454,139 @@ function saveEditsViewState(sid: string | null) {
     selected: editsSelected,
     selectedCallId: editsSelected != null && editsEntries?.[editsSelected] ? String(editsEntries[editsSelected].callId ?? "") : null,
     fileKey: fileSelKey,
+    fileRoundCallId,
     turnKey: turnSelKey,
-    leftScroll: body ? body.scrollTop : 0,
-    rightScroll: detail ? detail.scrollTop : 0,
+    leftScroll: visible === "edits" && body ? body.scrollTop : (prev?.leftScroll ?? 0),
+    rightScroll: visible === "edits" && detail ? detail.scrollTop : (prev?.rightScroll ?? 0),
     wcSelected,
     wcFilter,
     wcGroupBy,
     wcTypeFilter,
     wcActiveFile,
-    wcLeftScroll: wcBodyEl ? wcBodyEl.scrollTop : 0,
+    wcLeftScroll: visible === "wc" && wcBodyEl ? wcBodyEl.scrollTop : (prev?.wcLeftScroll ?? 0),
   };
+}
+// 更新内存快照 + debounce 落盘（可选仅滚动节流：滚动高频触发时跳过重绘相关字段无影响，字段本就全量采集）
+function trackViewStateChange(sid: string | null, immediate = false) {
+  if (!sid || activeView === "settings") return;
+  const st = captureLiveViewState(sid);
+  if (!st) return;
   editViewStates.set(sid, st);
   if (editViewStates.size > EDIT_VIEW_STATES_MAX) {
     const oldest = editViewStates.keys().next().value;
-    if (oldest !== undefined) editViewStates.delete(oldest);
+    if (oldest !== undefined && oldest !== sid) { editViewStates.delete(oldest); void svc("/pref", { key: `viewState:${oldest}`, value: null }).catch(() => {}); }
   }
+  // 离散变更（页签/过滤/选中/切会话）立即 flush——宿主回收 iframe 不挑时机，600ms debounce 内被杀即丢（六审 R7）；
+  // 仅滚动保留 600ms debounce（高频合并，最多丢最后一段滚动）
+  if (immediate) {
+    if (viewStateRestoring.has(sid)) return; // 同 R2：恢复在途不落盘
+    const t = viewStatePersistTimers.get(sid);
+    if (t) { clearTimeout(t); viewStatePersistTimers.delete(sid); }
+    void svc("/pref", { key: `viewState:${sid}`, value: JSON.stringify(st) }).catch(() => {});
+    return;
+  }
+  persistViewState(sid);
+}
+function sanitizeViewState(raw: unknown): EditViewState | null {
+  if (!raw || typeof raw !== "object") return null;
+  const o = raw as AnyRecord;
+  const views = ["edits", "wc", "file"];
+  const groupBys = ["time", "type", "file", "turn"];
+  const editTypes = ["all", "edit", "add", "del", "other"];
+  const dates = ["all", "today", "yesterday", "older"];
+  const scopes = ["all", "inproject"];
+  const wcGroupBys = ["type", "dir", "tree"];
+  const wcTypes = ["all", "modified", "added", "deleted", "replaced", "conflicted", "unversioned"];
+  const num = (v: unknown, fallback = 0) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : fallback);
+  const sOrNull = (v: unknown) => (typeof v === "string" && v ? v : null);
+  return {
+    view: pickStr(o.view, views, "edits"),
+    filter: typeof o.filter === "string" ? o.filter : "",
+    groupBy: pickStr(o.groupBy, groupBys, "time"),
+    typeFilter: pickStr(o.typeFilter, editTypes, "all"),
+    dateFilter: pickStr(o.dateFilter, dates, "all"),
+    scopeFilter: pickStr(o.scopeFilter, scopes, "all"),
+    selected: typeof o.selected === "number" && Number.isFinite(o.selected) && o.selected >= 0 ? o.selected : null,
+    selectedCallId: sOrNull(o.selectedCallId),
+    fileKey: sOrNull(o.fileKey),
+    fileRoundCallId: sOrNull(o.fileRoundCallId),
+    turnKey: sOrNull(o.turnKey),
+    leftScroll: num(o.leftScroll),
+    rightScroll: num(o.rightScroll),
+    wcSelected: sOrNull(o.wcSelected),
+    wcFilter: typeof o.wcFilter === "string" ? o.wcFilter : "",
+    wcGroupBy: pickStr(o.wcGroupBy, wcGroupBys, "type"),
+    wcTypeFilter: pickStr(o.wcTypeFilter, wcTypes, "all"),
+    wcActiveFile: num(o.wcActiveFile),
+    wcLeftScroll: num(o.wcLeftScroll),
+  };
+}
+function pickStr<T extends string>(v: unknown, allowed: string[], fallback: T): T {
+  return typeof v === "string" && (allowed as string[]).includes(v) ? v as T : fallback;
+}
+
+// ---------- 持续追踪当前会话的视图状态（挂接在各状态变更点 + 滚动节流） ----------
+let viewStateTrackTimer: ReturnType<typeof setTimeout> | null = null;
+function trackViewStateThrottled() { trackViewStateChange(sessionId); }
+function trackViewStateScroll() {
+  // 滚动高频：500ms 节流，一次定时器覆盖连续滚动
+  if (viewStateTrackTimer) return;
+  viewStateTrackTimer = setTimeout(() => { viewStateTrackTimer = null; trackViewStateChange(sessionId); }, 500);
+}
+// 在每个会话内的状态变更点调用：页签切换、过滤/分组/筛选、选中、滚动、diff 打开等
+function hookViewStateTracking() {
+  const hook = (rootEl: HTMLElement) => {
+    rootEl.addEventListener("scroll", (e) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.classList?.contains("svc-panel-body") || t.classList?.contains("svc-detail"))) trackViewStateScroll();
+    }, true); // 捕获阶段：内部滚动容器不冒泡
+  };
+  hook(editsLeft); hook(editsRight); hook(wcLeft); hook(wcRight); hook(fileLeft); hook(fileRight);
+}
+
+function saveEditsViewState(sid: string | null) {
+  if (!sid) return;
+  const st = captureLiveViewState(sid); // 与持续追踪共用同一采集逻辑，保证口径一致
+  if (!st) return;
+  editViewStates.set(sid, st);
+  if (editViewStates.size > EDIT_VIEW_STATES_MAX) {
+    const oldest = editViewStates.keys().next().value;
+    if (oldest !== undefined && oldest !== sid) { editViewStates.delete(oldest); void svc("/pref", { key: `viewState:${oldest}`, value: null }).catch(() => {}); }
+  }
+  // 恢复在途的会话：内存快照是默认态，落盘会覆盖磁盘真实快照（六审 R2）——只留内存，跳过 flush
+  if (viewStateRestoring.has(sid)) return;
+  // 切会话时刻的保存立即 flush：宿主回收 iframe 不挑时机，debounce 内被杀即丢切换前的状态（六审 R7）
+  const t = viewStatePersistTimers.get(sid);
+  if (t) { clearTimeout(t); viewStatePersistTimers.delete(sid); }
+  void svc("/pref", { key: `viewState:${sid}`, value: JSON.stringify(st) }).catch(() => {});
+}
+// iframe 重建后的兜底恢复：内存 Map 没有（新 iframe 实例）时从 /pref 读回该会话的持久化快照。
+// 内存命中走同步快路径；未命中异步读盘。注意：调用方必须把"拿到的视图"与"重绘"绑定在 Promise 链上，
+// 因为异步分支下恢复完成时面板可能已按默认值绘制，需要调用方按返回视图补一次 showView/重绘
+let viewStateRestoreSeq = 0; // 恢复代号：快速连切 A→B→C 时只认最新一次的落地，旧响应不 apply（六审 R1）
+// 恢复在途的会话集合：这些会话的内存快照还是默认态，切走时跳过落盘（六审 R2——默认态会覆盖磁盘真实快照）
+const viewStateRestoring = new Set<string>();
+async function restoreViewStateFromPref(sid: string | null): Promise<"edits" | "wc" | "file"> {
+  const seq = ++viewStateRestoreSeq;
+  const memView = applyEditsViewState(sid); // 内存命中即同步恢复（最新）
+  if (!sid || editViewStates.has(sid)) return memView;
+  viewStateRestoring.add(sid); // 标记恢复在途：期间该会话的切走保存跳过落盘（内存快照是默认态，落盘会污染磁盘）
+  try {
+    const r = await svc<{ value?: unknown }>("/pref", { key: `viewState:${sid}` });
+    viewStateRestoring.delete(sid);
+    if (seq !== viewStateRestoreSeq || sid !== sessionId) return memView; // 迟到响应：目标会话已变，放弃落地（六审 R1）
+    // /pref 存的是 JSON 字符串：先反序列化再校验（六审 B1——漏 parse 会让磁盘层整体失效）
+    let raw = r.value;
+    if (typeof raw === "string") {
+      try { raw = JSON.parse(raw); } catch { raw = null; }
+    }
+    const st = sanitizeViewState(raw);
+    if (st) {
+      editViewStates.set(sid, st);
+      return applyEditsViewState(sid); // 用持久化快照覆盖默认值（含页签/过滤/选中锚点/滚动位置）
+    }
+  } catch { viewStateRestoring.delete(sid); }
+  return memView;
 }
 function applyEditsViewState(sid: string | null): "edits" | "wc" | "file" {
   const st = sid ? editViewStates.get(sid) : undefined;
@@ -1449,11 +1598,15 @@ function applyEditsViewState(sid: string | null): "edits" | "wc" | "file" {
   editsScopeFilter = st?.scopeFilter ?? "all";
   editsSelected = st?.selected ?? null;
   fileSelKey = st?.fileKey ?? null;
+  fileRoundCallId = st?.fileRoundCallId ?? null;
   turnSelKey = st?.turnKey ?? null;
   editsActiveFile = 0;
   pendingSelectedCallId = st?.selectedCallId ?? null;
   pendingLeftScroll = st ? st.leftScroll : null;
-  pendingRightScroll = st ? st.rightScroll : null;
+  // 右栏滚动恢复按视图隔离：edits 的滚动偏移不能被 wc 的 paintDetail 消费（六审 R6），反之亦然
+  if (view === "edits") { pendingRightScroll = st ? st.rightScroll : null; pendingWcRightScroll = null; }
+  else if (view === "wc") { pendingWcRightScroll = st ? st.rightScroll : null; pendingRightScroll = null; }
+  else { pendingRightScroll = null; pendingWcRightScroll = null; }
   wcSelected = st?.wcSelected ?? null;
   wcFilter = st?.wcFilter ?? "";
   wcGroupBy = st?.wcGroupBy ?? "type";
@@ -1627,12 +1780,12 @@ function paintEditsLeft() {
   // 过滤/分组工具行：分组方式（时间/类型/文件）+ 类型过滤 + 日期过滤 + 位置过滤
   const bar = h("div", { style: "flex:1 1 100%;display:flex;gap:4px;flex-wrap:wrap;align-items:center;min-width:0" });
   // 重新分组后右栏也要跟着切换视图；改过滤条件时按文件模式的轮次回放要同步刷新
-  const refilter = (apply: () => void) => { apply(); paintEditsLeft(); if (editsGroupBy === "file") paintEditsFileRight(); else if (editsGroupBy === "turn") paintEditsTurnRight(); };
+  const refilter = (apply: () => void) => { apply(); paintEditsLeft(); if (editsGroupBy === "file") paintEditsFileRight(); else if (editsGroupBy === "turn") paintEditsTurnRight(); trackViewStateChange(sessionId, true); };
   seg(bar, [
-    { label: "按时间", on: editsGroupBy === "time", onClick: () => { editsGroupBy = "time"; paintEditsLeft(); paintEditsRight(); } },
-    { label: "按类型", on: editsGroupBy === "type", onClick: () => { editsGroupBy = "type"; paintEditsLeft(); paintEditsRight(); } },
-    { label: "按文件", on: editsGroupBy === "file", onClick: () => { editsGroupBy = "file"; paintEditsLeft(); paintEditsRight(); } },
-    { label: "按轮次", on: editsGroupBy === "turn", onClick: () => { editsGroupBy = "turn"; paintEditsLeft(); paintEditsRight(); } },
+    { label: "按时间", on: editsGroupBy === "time", onClick: () => { editsGroupBy = "time"; paintEditsLeft(); paintEditsRight(); trackViewStateChange(sessionId, true); } },
+    { label: "按类型", on: editsGroupBy === "type", onClick: () => { editsGroupBy = "type"; paintEditsLeft(); paintEditsRight(); trackViewStateChange(sessionId, true); } },
+    { label: "按文件", on: editsGroupBy === "file", onClick: () => { editsGroupBy = "file"; paintEditsLeft(); paintEditsRight(); trackViewStateChange(sessionId, true); } },
+    { label: "按轮次", on: editsGroupBy === "turn", onClick: () => { editsGroupBy = "turn"; paintEditsLeft(); paintEditsRight(); trackViewStateChange(sessionId, true); } },
   ]);
   seg(bar, [
     { label: "全部类型", on: editsTypeFilter === "all", onClick: () => refilter(() => { editsTypeFilter = "all"; }) },
@@ -1709,7 +1862,7 @@ function paintEditsBody() {
       const kind0 = editKind(first);
       const act = kind0 === "add" ? { cls: "A", letter: "A" } : kind0 === "del" ? { cls: "D", letter: "D" } : { cls: "M", letter: "M" };
       const agents = Array.from(new Set(idxs.map((i) => childAgentName(edits[i])).filter((x) => !!x))) as string[];
-      body.appendChild(h("button", { class: "svc-card" + (fileSelKey === key ? " svc-on" : ""), type: "button", "data-f": key, title: `${fullTime(Number(first.ts))} 起 · 共 ${idxs.length} 轮修改${sp.parent ? ` · ${sp.parent}` : ""}`, onClick: () => { fileSelKey = key; editsSelected = null; paintEditsBody(); paintEditsFileRight(); } },
+      body.appendChild(h("button", { class: "svc-card" + (fileSelKey === key ? " svc-on" : ""), type: "button", "data-f": key, title: `${fullTime(Number(first.ts))} 起 · 共 ${idxs.length} 轮修改${sp.parent ? ` · ${sp.parent}` : ""}`, onClick: () => { fileSelKey = key; editsSelected = null; paintEditsBody(); paintEditsFileRight(); trackViewStateChange(sessionId, true); } },
         h("div", { class: "svc-card-meta" },
           h("span", { class: "svc-act svc-act-" + act.cls }, act.letter),
           h("span", { class: "svc-card-path", title: key }, sp.name),
@@ -1751,7 +1904,7 @@ function paintEditsBody() {
         ? `${smartWhen(Number(last.ts))} – ${fullTime(Number(first.ts)).slice(11, 16)}`
         : smartWhen(Number(first.ts));
       const child = childSuffix(first); // 子代理回合带上派发描述与代理类型
-      const card = h("button", { class: "svc-card" + (turnSelKey === t.key ? " svc-on" : ""), type: "button", "data-t": t.key, title: `第 ${num} 轮 · ${fullTime(Number(last.ts))} – ${fullTime(Number(first.ts))}${kindText ? ` · ${kindText}` : ""}${child}`, onClick: () => { turnSelKey = t.key; editsSelected = null; editsActiveFile = 0; paintEditsBody(); paintEditsTurnRight(); } },
+      const card = h("button", { class: "svc-card" + (turnSelKey === t.key ? " svc-on" : ""), type: "button", "data-t": t.key, title: `第 ${num} 轮 · ${fullTime(Number(last.ts))} – ${fullTime(Number(first.ts))}${kindText ? ` · ${kindText}` : ""}${child}`, onClick: () => { turnSelKey = t.key; editsSelected = null; editsActiveFile = 0; paintEditsBody(); paintEditsTurnRight(); trackViewStateChange(sessionId, true); } },
         h("div", { class: "svc-card-meta" },
           h("span", { class: "svc-card-path", title: kindText }, `第 ${num} 轮 · ${idxs.length} 条 · ${fileCount} 文件`),
           childTagEl(first),
@@ -2030,7 +2183,7 @@ function paintEditsFileRight() {
     return { value: p, label: `第 ${total - p} 轮 · ${ee.tool}${childSuffix(ee)} · ${fullTime(Number(ee.ts))}`, stats: (s2.added || s2.deleted) ? `+${s2.added} −${s2.deleted}` : "" };
   });
   const curLabel = labels[selPos] ?? { value: selPos, label: "", stats: "" };
-  const pickRound = (pos: number) => { fileRoundCallId = String(edits[rounds[pos]].callId ?? ""); paintEditsFileRight(); };
+  const pickRound = (pos: number) => { fileRoundCallId = String(edits[rounds[pos]].callId ?? ""); paintEditsFileRight(); trackViewStateChange(sessionId); };
   const bar = h("div", { class: "svc-toolbar" });
   bar.appendChild(makeSearchSelect({ ...curLabel, title: curLabel.label }, labels, pickRound));
   seg(bar, [
@@ -2103,7 +2256,7 @@ function paintEditsFileRight() {
 }
 
 // ---------- wc view ----------
-function resetWcData() { wcState = "idle"; wcEntries = null; wcError = null; wcSelected = null; wcScanSeq++; wcDiffSeq++; wcParsed.clear(); wcErrors.clear(); wcDiffLoading = false; }
+function resetWcData() { wcState = "idle"; wcEntries = null; wcError = null; wcSelected = null; wcDiffPending = null; wcScanSeq++; wcDiffSeq++; wcParsed.clear(); wcErrors.clear(); wcDiffLoading = false; }
 
 // 会话改动模式：只扫描本会话（含子代理）改过且位于工程内的文件——
 // 目标清单来自 journal，svn status --targets 定点查询，免全树扫描。
@@ -2112,8 +2265,11 @@ async function scanWcSession() {
   dbg("wc-scan-session", { dir: wcDir });
   const seq = ++wcScanSeq; // 扫描与单文件 diff 各用独立序号（共用会让 diff 请求把扫描判过期，左栏卡在"扫描中…"）
   wcState = "loading";
-  const want = wcSelected; // 会话恢复的选中文件；扫描开始即清（扫描完成后重新拉取）
-  wcSelected = null;
+  const want = wcSelected; // 会话恢复的选中文件；扫描开始即挂起（保留在快照里，扫描完成后重新拉取）
+  // 注意：这里不能把 wcSelected 清成 null——扫描期间任何一次快照追踪（切走/滚动）都会把 null 写进
+  // 会话视图状态并持久化，覆盖掉恢复值，导致"列表恢复了但选中的 diff 没了"（2026-12-15 实测复发）。
+  // 扫描期间右栏由 wcDiffPending 驱动显示"扫描后选择"占位，不依赖 wcSelected===null。
+  wcDiffPending = want;
   paintWcLeft(); paintWcRight();
   const edits = await fetchEdits();
   if (seq !== wcScanSeq) return;
@@ -2134,31 +2290,35 @@ async function scanWcSession() {
     }
   }
   if (targets.length === 0) {
-    wcState = "ready"; wcError = null; wcEntries = []; wcTruncated = false;
+    wcState = "ready"; wcError = null; wcEntries = []; wcTruncated = false; wcDiffPending = null;
     paintWcLeft();
     return;
   }
   void svc<{ entries?: Array<{ path: string; item: string }>; truncated?: boolean; error?: string }>("/svn-status", { directory: wcDir, targets }).then((r) => {
     if (seq !== wcScanSeq) return;
     wcState = "ready";
-    if (r.error) { wcError = r.error; dbg("wc-scan-error", { error: r.error }); wcEntries = null; }
+    wcDiffPending = null; // 扫描结束，挂起选中清掉（后续由 wcSelected / reopen 链路接管）
+    if (r.error) { wcError = r.error; dbg("wc-scan-error", { error: r.error }); wcEntries = null; paintWcLeft(); }
     else {
       wcError = null; wcEntries = r.entries ?? []; wcTruncated = !!r.truncated;
       paintWcLeft();
-      // 恢复会话或动作入口在扫描期间选中的文件：扫描拿到真实 svn 状态后补拉 diff（支持 unversioned 直出）
+      // 恢复会话或动作入口在扫描期间选中的文件：扫描拿到真实 svn 状态后补拉 diff（支持 unversioned 直出）。
+      // 文件若已被用户/恢复链路选中则跳过；恢复的选中仍在 wcSelected 里（扫描期间不再清空，见上方注释）
       const reopen = wcSelected ?? want;
       if (reopen && !wcParsed.has(reopen)) openWcFileDiff(reopen);
     }
   }, (e) => {
     if (seq !== wcScanSeq) return;
-    wcState = "ready"; wcError = String((e as Error)?.message ?? e); dbg("wc-scan-error", { error: wcError });
+    wcState = "ready"; wcError = String((e as Error)?.message ?? e); wcDiffPending = null; dbg("wc-scan-error", { error: wcError });
     paintWcLeft();
   });
 }
 
-const WC_KIND_LABEL: Record<string, string> = { modified: "修改", added: "新增", deleted: "删除", replaced: "替换", conflicted: "冲突" };
-function normWcKind(item: string): "modified" | "added" | "deleted" | "replaced" | "conflicted" {
-  if (item === "unversioned") return "added";
+const WC_KIND_LABEL: Record<string, string> = { modified: "修改", added: "新增", deleted: "删除", replaced: "替换", conflicted: "冲突", unversioned: "未受控" };
+// unversioned（? 未接管）单独定性：A 在 SVN 语义里是"已调度纳管"，与 ? 混用会误导提交决策（2026-12-15 定案）；
+// 定性为独立的 "unversioned" 视图类型，徽标走 statusBadge 的 ?（Q 灰色），筛选 chip 在存在时动态补齐
+function normWcKind(item: string): "modified" | "added" | "deleted" | "replaced" | "conflicted" | "unversioned" {
+  if (item === "unversioned") return "unversioned";
   if (item === "missing") return "deleted";
   if (item === "modified" || item === "added" || item === "deleted" || item === "replaced" || item === "conflicted") return item;
   return "modified";
@@ -2209,7 +2369,7 @@ function paintWcLeft() {
   head.appendChild(copyBtn);
   // 分组维度（按类型 / 按目录 / 目录树）+ 状态筛选 chip
   const bar = h("div", { style: "flex:1 1 100%;display:flex;gap:4px;flex-wrap:wrap;align-items:center;min-width:0" });
-  const refilter = (apply: () => void) => { apply(); paintWcLeft(); };
+  const refilter = (apply: () => void) => { apply(); paintWcLeft(); trackViewStateChange(sessionId, true); };
   seg(bar, [
     { label: "按类型", on: wcGroupBy === "type", onClick: () => refilter(() => { wcGroupBy = "type"; }) },
     { label: "按目录", on: wcGroupBy === "dir", onClick: () => refilter(() => { wcGroupBy = "dir"; }) },
@@ -2222,6 +2382,9 @@ function paintWcLeft() {
     { label: "新增", on: wcTypeFilter === "added", onClick: () => refilter(() => { wcTypeFilter = "added"; }) },
     { label: "删除", on: wcTypeFilter === "deleted", onClick: () => refilter(() => { wcTypeFilter = "deleted"; }) },
   ];
+  if (presentKinds.has("unversioned") || wcTypeFilter === "unversioned") {
+    filterItems.push({ label: "未受控", on: wcTypeFilter === "unversioned", onClick: () => refilter(() => { wcTypeFilter = "unversioned"; }) });
+  }
   if (presentKinds.has("replaced") || wcTypeFilter === "replaced") {
     filterItems.push({ label: "替换", on: wcTypeFilter === "replaced", onClick: () => refilter(() => { wcTypeFilter = "replaced"; }) });
   }
@@ -2357,7 +2520,7 @@ function paintWcBody() {
     }
     groupedCards(body, "wc-dir", groups, paintWcBody, forceExpand, defaultExpandAll);
   } else {
-    const order = ["modified", "added", "deleted", "replaced", "conflicted"];
+    const order = ["modified", "added", "unversioned", "deleted", "replaced", "conflicted"];
     const groups: Array<{ key: string; title: string; cards: HTMLElement[] }> = [];
     for (const item of order) {
       const cards: HTMLElement[] = [];
@@ -2463,20 +2626,26 @@ function openWcFileDiff(path: string) {
 }
 
 function paintWcRight() {
-  if (!wcSelected || wcDiffLoading) {
+  if ((!wcSelected && !wcDiffPending) || wcDiffLoading) {
     detailNav = null;
     const { body } = rightPanel(wcRight);
-    body.appendChild(h("div", { class: "svc-empty" }, wcSelected ? "svn diff…" : (editsLayout === "bottom" || document.body.classList.contains("svc-narrow") ? "扫描后在上方选择一个文件，这里显示它工作副本 vs BASE 的 diff" : "扫描后在左侧选择一个文件，这里显示它工作副本 vs BASE 的 diff")));
+    body.appendChild(h("div", { class: "svc-empty" }, (wcSelected || wcDiffPending) ? "svn diff…" : (editsLayout === "bottom" || document.body.classList.contains("svc-narrow") ? "扫描后在上方选择一个文件，这里显示它工作副本 vs BASE 的 diff" : "扫描后在左侧选择一个文件，这里显示它工作副本 vs BASE 的 diff")));
     return;
   }
   const files = wcParsed.get(wcSelected) ?? [];
   const err = wcErrors.get(wcSelected);
+  // paintDetail 内部消费 pendingRightScroll：临时换成 wc 自己的恢复值，避免误用 edits 的偏移（六审 R6）
+  const swap = pendingRightScroll;
+  pendingRightScroll = pendingWcRightScroll;
+  pendingWcRightScroll = null;
   paintDetail(wcRight, {
     title: `${relTo(wcSelected, wcDir)} · 工作副本 vs BASE`, files, activeFile: wcActiveFile,
     split: prefs.split, wrap: prefs.wrap,
     absPathOf: (f) => resolvePath(f.path, wcDir),
     note: err ? ("读取差异失败：" + err) : "该文件没有可显示的文本差异。",
   }, () => paintWcRight(), (idx) => { wcActiveFile = idx; fullNav.idx = -1; fullNav.autoJumped = false; paintWcRight(); });
+  pendingWcRightScroll = pendingRightScroll; // paintDetail 未消费的剩余值放回 wc 自己的槽位
+  pendingRightScroll = swap;
 }
 
 // ---------- layout & lifecycle ----------
@@ -3153,6 +3322,7 @@ function buildChrome() {
   settingsWrap.appendChild(settingsBody);
 
   root.appendChild(editsWrap); root.appendChild(wcWrap); root.appendChild(fileWrap); root.appendChild(settingsWrap);
+  hookViewStateTracking(); // 滚动持续追踪（过滤/选中/页签在各变更点显式调用 trackViewStateChange）
   applyWidths();
   void loadPrefs();
   if (!editsPollTimer) editsPollTimer = setInterval(pollEdits, 5000);
@@ -3160,12 +3330,13 @@ function buildChrome() {
   tabs = mountTabs(tabsEl, {
     items: [{ id: "edits", label: "AI 每次改动" }, { id: "wc", label: "工作副本 (SVN·全项目)" }, { id: "file", label: "文件查看" }],
     activeId: "edits",
-    onChange: (next: string) => { const v = (next === "wc" || next === "file") ? next : "edits"; dbg("tab-change", { view: v }); showView(v); },
+    onChange: (next: string) => { const v = (next === "wc" || next === "file") ? next : "edits"; dbg("tab-change", { view: v }); showView(v); trackViewStateChange(sessionId, true); },
   });
 }
 
 function showView(view: "edits" | "wc" | "file" | "settings") {
   activeView = view;
+  trackViewStateChange(sessionId, true); // 页签切换立即落盘（view 字段随 activeView 更新）
   if (view !== "settings") tabs?.update({ activeId: view });
   editsWrap.style.display = view === "edits" ? "" : "none";
   wcWrap.style.display = view === "wc" ? "" : "none";
@@ -3279,43 +3450,62 @@ host.onReady((ctx: AnyRecord) => {
 
   const item = ctx.item as AnyRecord | null;
   if (item && (item.kind === "file" || item.kind === "diff") && typeof item.path === "string") {
-  if (!mounted) { buildChrome(); mounted = true; }
-  else if (contextChanged) switchSessionContext(prevSid); // 动作入口切会话同样要走公共清理（否则旧会话数据串进新会话缓存）
-    let p = item.path;
-    if (!/^[A-Za-z]:[\\/]/.test(p) && dir) p = dir.replace(/[\\/]+$/, "") + "\\" + p.replace(/\//g, "\\").replace(/^[\\/]+/, "");
-    if (dir) { wcDir = dir; }
-    showView("wc");
-    void openWcFileDiff(p);
+    if (!mounted) {
+      buildChrome(); mounted = true;
+      // 动作入口首开：iframe 重建场景同样从 /pref 恢复该会话状态，再跳转目标文件
+      void restoreViewStateFromPref(sessionId).then(() => {
+        let p2 = item.path as string;
+        if (!/^[A-Za-z]:[\\/]/.test(p2) && dir) p2 = dir!.replace(/[\\/]+$/, "") + "\\" + p2.replace(/\//g, "\\").replace(/^[\\/]+/, "");
+        if (dir) { wcDir = dir; }
+        showView("wc");
+        void openWcFileDiff(p2);
+      });
+      return;
+    }
+    void switchSessionContext(prevSid).then(() => { // 动作入口切会话同样要走公共清理（否则旧会话数据串进新会话缓存）
+      let p2 = item.path as string;
+      if (!/^[A-Za-z]:[\\/]/.test(p2) && dir) p2 = dir!.replace(/[\\/]+$/, "") + "\\" + p2.replace(/\//g, "\\").replace(/^[\\/]+/, "");
+      if (dir) { wcDir = dir; }
+      showView("wc");
+      void openWcFileDiff(p2);
+    });
     return;
   }
   if (!mounted) {
     buildChrome(); mounted = true;
-    const restoredView = applyEditsViewState(sessionId); // 面板重开后恢复本会话上次的视图（应用生命周期内）
     if (dir) wcDir = dir;
-    showView(restoredView);
-    if (restoredView === "edits") loadEdits();
+    // 面板 iframe 可能被宿主回收重建：内存 Map 为空时从 /pref 读回该会话的持久化视图状态
+    void restoreViewStateFromPref(sessionId).then((restoredView) => {
+      showView(restoredView);
+      if (restoredView === "edits") loadEdits();
+      else if (restoredView === "wc" && wcState === "idle" && wcDir && sessionId) void scanWcSession();
+    });
     return;
   }
-  const restoredView = switchSessionContext(prevSid);
-  showView(restoredView);            // 恢复该会话离开时所在的页签
-  if (restoredView === "edits") loadEdits();
+  void switchSessionContext(prevSid).then((restoredView) => {
+    showView(restoredView);            // 恢复该会话离开时所在的页签（内存或持久化快照）
+    if (restoredView === "edits") loadEdits();
+    else if (restoredView === "wc" && wcState === "idle" && wcDir && sessionId) void scanWcSession();
+  });
 });
 
 // 切会话的公共清理（普通切换与动作入口共用）：保存旧会话视图状态 → 恢复新会话视图状态 →
 // 失效在途请求 → 上缓存/清数据 → 重载最近清单。缺任何一步都会跨会话串台
 // （在途 loadEdits 落地写错缓存、wcEntries 残留、最近清单写错会话键）
-function switchSessionContext(prevSid: string | null): "edits" | "wc" | "file" {
+function switchSessionContext(prevSid: string | null): Promise<"edits" | "wc" | "file"> {
   saveEditsViewState(prevSid);       // 切走前保存本会话的视图状态（页签/选中/滚动/过滤）
-  const restoredView = applyEditsViewState(sessionId); // 切回时恢复目标会话的视图状态
+  resetWcData(); // 先清工作副本数据再恢复快照：applyEditsViewState 会写 wcSelected，顺序颠倒会被这里清成 null（六审 B2）
+  const restored = restoreViewStateFromPref(sessionId); // 切回时恢复目标会话的视图状态（内存优先，未命中读 /pref 持久化）
   editsSeq++; // 使旧会话的在途请求失效，防止其落地污染新会话视图
   editBodySeq++; // 同上：旧会话在途的 /edit-bodies 回调只写缓存、不重绘新会话右栏
   const cachedEdits = sessionId ? sessionEditsCache.get(sessionId) : undefined;
   editsEntries = cachedEdits ? cachedEdits.edits : null;
   editsParsed = cachedEdits ? cachedEdits.parsed : new Map();
   editsLoading = false;
-  resetWcData();
   wcDir = dir;
-  fileRoundsFor = null; fileRoundCallId = null; // 轮次选择按会话隔离（同路径文件不继承上个会话的选中轮次）
+  // 轮次选择按会话隔离，但选中轮次本身随快照走：fileRoundCallId 已入 EditViewState 持久化，
+  // 这里只重置"快照归属的文件清单"锚（fileRoundsFor），不再清 fileRoundCallId（六审 R3）
+  fileRoundsFor = null;
   void loadFileRecents().then(() => { if (activeView === "file") paintFileResults(); }); // 最近清单按会话隔离：切会话重载
-  return restoredView;
+  return restored;
 }

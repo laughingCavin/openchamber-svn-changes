@@ -599,7 +599,7 @@ var route = async (method, path, body) => {
     } catch {
       return { error: "bad json body" };
     }
-    const key = String(input.key ?? "").replace(/[^A-Za-z0-9_.-]/g, "");
+    const key = String(input.key ?? "").replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 120);
     if (!key) return { error: "key required" };
     const file = join(homedir(), ".openchamber-svn-changes", "prefs.json");
     try {
@@ -610,10 +610,17 @@ var route = async (method, path, body) => {
       }
       if ("value" in input) {
         const v = input.value;
-        prefs[key] = typeof v === "number" || typeof v === "string" || typeof v === "boolean" ? v : null;
+        if (v === null) {
+          delete prefs[key];
+        } else if (typeof v === "number" || typeof v === "string" || typeof v === "boolean") {
+          if (typeof v === "string" && v.length > 16e3) return { error: "value too large" };
+          prefs[key] = v;
+        } else {
+          return { error: "unsupported value type" };
+        }
         mkdirSync(join(homedir(), ".openchamber-svn-changes"), { recursive: true });
         writeFileSync(file, JSON.stringify(prefs), "utf8");
-        return { ok: true, value: prefs[key] };
+        return { ok: true, value: prefs[key] ?? null };
       }
       return { value: prefs[key] ?? null };
     } catch (e) {

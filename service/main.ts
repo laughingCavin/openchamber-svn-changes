@@ -625,7 +625,7 @@ const route = async (method: string, path: string, body: string): Promise<Record
     } catch {
       return { error: "bad json body" };
     }
-    const key = String(input.key ?? "").replace(/[^A-Za-z0-9_.-]/g, "");
+    const key = String(input.key ?? "").replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 120);
     if (!key) return { error: "key required" };
     const file = join(homedir(), ".openchamber-svn-changes", "prefs.json");
     try {
@@ -636,10 +636,17 @@ const route = async (method: string, path: string, body: string): Promise<Record
       }
       if ("value" in input) {
         const v = input.value;
-        prefs[key] = typeof v === "number" || typeof v === "string" || typeof v === "boolean" ? v : null;
+        // value=null 删除该键（会话视图状态淘汰时清理）；对象值（如整包视图状态 JSON 串之外的形态）拒绝写入防膨胀
+        if (v === null) { delete prefs[key]; }
+        else if (typeof v === "number" || typeof v === "string" || typeof v === "boolean") {
+          if (typeof v === "string" && v.length > 16_000) return { error: "value too large" };
+          prefs[key] = v;
+        } else {
+          return { error: "unsupported value type" };
+        }
         mkdirSync(join(homedir(), ".openchamber-svn-changes"), { recursive: true });
         writeFileSync(file, JSON.stringify(prefs), "utf8");
-        return { ok: true, value: prefs[key] };
+        return { ok: true, value: prefs[key] ?? null };
       }
       return { value: prefs[key] ?? null };
     } catch (e) {

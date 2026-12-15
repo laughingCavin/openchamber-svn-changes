@@ -18712,7 +18712,13 @@ ${GUEST_UI_LOOK_CSS}`;
       wcEntries = [];
       wcTruncated = false;
       wcDiffPending = null;
+      wcSelected = null;
+      wcActiveFile = 0;
+      wcParsed.clear();
+      wcErrors.clear();
+      wcDiffPending = null;
       paintWcLeft();
+      paintWcRight();
       return;
     }
     void svc("/svn-status", { directory: wcDir, targets }).then((r) => {
@@ -18728,8 +18734,14 @@ ${GUEST_UI_LOOK_CSS}`;
         wcError = null;
         wcEntries = r.entries ?? [];
         wcTruncated = !!r.truncated;
+        if (wcSelected && !wcEntries.some((en) => en.path === wcSelected)) {
+          wcParsed.delete(wcSelected);
+          wcErrors.delete(wcSelected);
+          wcSelected = null;
+          wcActiveFile = 0;
+        }
         paintWcLeft();
-        const reopen = wcSelected ?? want;
+        const reopen = wcSelected;
         if (reopen && !wcParsed.has(reopen)) openWcFileDiff(reopen);
       }
     }, (e) => {
@@ -19082,7 +19094,8 @@ ${GUEST_UI_LOOK_CSS}`;
       if (r.error) {
         wcDiffLoading = false;
         wcParsed.delete(path);
-        wcErrors.set(path, String(r.error));
+        const raw = String(r.error);
+        wcErrors.set(path, /E155010|E720002|was not found|找不到指定的/i.test(raw) ? "\u6587\u4EF6\u5DF2\u4E0D\u5B58\u5728\uFF08\u53EF\u80FD\u5DF2\u88AB\u5220\u9664\u6216 svn revert \u8FD8\u539F\uFF09" : raw);
         paintWcRight();
         return;
       }

@@ -2291,7 +2291,9 @@ async function scanWcSession() {
   }
   if (targets.length === 0) {
     wcState = "ready"; wcError = null; wcEntries = []; wcTruncated = false; wcDiffPending = null;
-    paintWcLeft();
+    // 清空选中与相关缓存：本会话已无任何改动，右栏不得残留上一个选中文件的错误/详情卡片
+    wcSelected = null; wcActiveFile = 0; wcParsed.clear(); wcErrors.clear(); wcDiffPending = null;
+    paintWcLeft(); paintWcRight();
     return;
   }
   void svc<{ entries?: Array<{ path: string; item: string }>; truncated?: boolean; error?: string }>("/svn-status", { directory: wcDir, targets }).then((r) => {
@@ -2301,10 +2303,16 @@ async function scanWcSession() {
     if (r.error) { wcError = r.error; dbg("wc-scan-error", { error: r.error }); wcEntries = null; paintWcLeft(); }
     else {
       wcError = null; wcEntries = r.entries ?? []; wcTruncated = !!r.truncated;
+      // 选中调和：最新扫描清单里已不存在（被还原/删除/接管状态消失）的选中文件立即让出，
+      // 右栏回到空态——否则残留上一轮的错误/详情卡片，而本会话实际已无改动（2026-12-15 实测）
+      if (wcSelected && !wcEntries.some((en) => en.path === wcSelected)) {
+        wcParsed.delete(wcSelected); wcErrors.delete(wcSelected);
+        wcSelected = null; wcActiveFile = 0;
+      }
       paintWcLeft();
       // 恢复会话或动作入口在扫描期间选中的文件：扫描拿到真实 svn 状态后补拉 diff（支持 unversioned 直出）。
       // 文件若已被用户/恢复链路选中则跳过；恢复的选中仍在 wcSelected 里（扫描期间不再清空，见上方注释）
-      const reopen = wcSelected ?? want;
+      const reopen = wcSelected;
       if (reopen && !wcParsed.has(reopen)) openWcFileDiff(reopen);
     }
   }, (e) => {
@@ -2601,7 +2609,13 @@ function openWcFileDiff(path: string) {
   }
   void svc<{ diff?: string; truncated?: boolean; error?: string }>("/svn-diff", { directory: wcDir, path }).then((r) => {
     if (seq !== wcDiffSeq || wcSelected !== path) return;
-    if (r.error) { wcDiffLoading = false; wcParsed.delete(path); wcErrors.set(path, String(r.error)); paintWcRight(); return; }
+    if (r.error) {
+      wcDiffLoading = false; wcParsed.delete(path);
+      // 文件节点已不存在（被删除/还原）时翻译成人话，不裸抛 svn 错误码
+      const raw = String(r.error);
+      wcErrors.set(path, /E155010|E720002|was not found|找不到指定的/i.test(raw) ? "文件已不存在（可能已被删除或 svn revert 还原）" : raw);
+      paintWcRight(); return;
+    }
     wcErrors.delete(path);
     const text = (r.diff ?? "").length ? (r.diff as string) : "";
     const files = text ? parseUnifiedDiff(text) : [];

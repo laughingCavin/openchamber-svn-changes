@@ -17121,7 +17121,7 @@ ${GUEST_UI_LOOK_CSS}`;
   var wcSelected = null;
   var wcDiffPending = null;
   var wcFilter = "";
-  var wcGroupBy = "type";
+  var wcGroupBy = "tree";
   var wcTypeFilter = "all";
   var wcActiveFile = 0;
   var wcParsed = /* @__PURE__ */ new Map();
@@ -17713,7 +17713,7 @@ ${GUEST_UI_LOOK_CSS}`;
       rightScroll: num(o.rightScroll),
       wcSelected: sOrNull(o.wcSelected),
       wcFilter: typeof o.wcFilter === "string" ? o.wcFilter : "",
-      wcGroupBy: pickStr(o.wcGroupBy, wcGroupBys, "type"),
+      wcGroupBy: pickStr(o.wcGroupBy, wcGroupBys, "tree"),
       wcTypeFilter: pickStr(o.wcTypeFilter, wcTypes, "all"),
       wcActiveFile: num(o.wcActiveFile),
       wcLeftScroll: num(o.wcLeftScroll)
@@ -17822,7 +17822,7 @@ ${GUEST_UI_LOOK_CSS}`;
     }
     wcSelected = st?.wcSelected ?? null;
     wcFilter = st?.wcFilter ?? "";
-    wcGroupBy = st?.wcGroupBy ?? "type";
+    wcGroupBy = st?.wcGroupBy ?? "tree";
     wcTypeFilter = st?.wcTypeFilter ?? "all";
     wcActiveFile = st?.wcActiveFile ?? 0;
     pendingWcLeftScroll = st ? st.wcLeftScroll : null;

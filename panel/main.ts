@@ -991,7 +991,7 @@ let wcDiffSeq = 0; // 单文件 diff 专用序号（与扫描分离，互不判�
 let wcSelected: string | null = null; // path
 let wcDiffPending: string | null = null; // 扫描期间挂起的选中文件（恢复值），扫描完成后由 want 链路重新拉取 diff
 let wcFilter = "";
-let wcGroupBy: "type" | "dir" | "tree" = "type";
+let wcGroupBy: "type" | "dir" | "tree" = "tree"; // 默认目录树（2026-12-15 用户定案；会话快照持久化后以恢复值为准）
 let wcTypeFilter: "all" | "modified" | "added" | "deleted" | "replaced" | "conflicted" | "unversioned" = "all";
 let wcActiveFile = 0;
 const wcParsed = new Map<string, File[]>();
@@ -1515,7 +1515,7 @@ function sanitizeViewState(raw: unknown): EditViewState | null {
     rightScroll: num(o.rightScroll),
     wcSelected: sOrNull(o.wcSelected),
     wcFilter: typeof o.wcFilter === "string" ? o.wcFilter : "",
-    wcGroupBy: pickStr(o.wcGroupBy, wcGroupBys, "type"),
+    wcGroupBy: pickStr(o.wcGroupBy, wcGroupBys, "tree"),
     wcTypeFilter: pickStr(o.wcTypeFilter, wcTypes, "all"),
     wcActiveFile: num(o.wcActiveFile),
     wcLeftScroll: num(o.wcLeftScroll),
@@ -1609,7 +1609,7 @@ function applyEditsViewState(sid: string | null): "edits" | "wc" | "file" {
   else { pendingRightScroll = null; pendingWcRightScroll = null; }
   wcSelected = st?.wcSelected ?? null;
   wcFilter = st?.wcFilter ?? "";
-  wcGroupBy = st?.wcGroupBy ?? "type";
+  wcGroupBy = st?.wcGroupBy ?? "tree";
   wcTypeFilter = st?.wcTypeFilter ?? "all";
   wcActiveFile = st?.wcActiveFile ?? 0;
   pendingWcLeftScroll = st ? st.wcLeftScroll : null;

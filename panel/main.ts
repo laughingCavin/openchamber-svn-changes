@@ -2308,6 +2308,7 @@ async function scanWcSession() {
       if (wcSelected && !wcEntries.some((en) => en.path === wcSelected)) {
         wcParsed.delete(wcSelected); wcErrors.delete(wcSelected);
         wcSelected = null; wcActiveFile = 0;
+        paintWcRight(); // 扫描开始时右栏已按当时的 wcSelected 画过一帧，清完必须补绘空态
       }
       paintWcLeft();
       // 恢复会话或动作入口在扫描期间选中的文件：扫描拿到真实 svn 状态后补拉 diff（支持 unversioned 直出）。

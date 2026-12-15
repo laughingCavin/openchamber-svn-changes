@@ -18739,6 +18739,7 @@ ${GUEST_UI_LOOK_CSS}`;
           wcErrors.delete(wcSelected);
           wcSelected = null;
           wcActiveFile = 0;
+          paintWcRight();
         }
         paintWcLeft();
         const reopen = wcSelected;

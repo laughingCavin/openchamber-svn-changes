@@ -18679,6 +18679,14 @@ ${GUEST_UI_LOOK_CSS}`;
     wcErrors.clear();
     wcDiffLoading = false;
   }
+  function invalidateWcFullFileCaches() {
+    for (const en of wcEntries ?? []) {
+      const abs = resolvePath(en.path, wcDir);
+      if (!abs) continue;
+      fileContentCache.delete(abs);
+      fullFileErrors.delete(abs);
+    }
+  }
   async function scanWcSession() {
     if (!wcDir || wcState === "loading") return;
     dbg("wc-scan-session", { dir: wcDir });
@@ -18734,6 +18742,7 @@ ${GUEST_UI_LOOK_CSS}`;
         wcError = null;
         wcEntries = r.entries ?? [];
         wcTruncated = !!r.truncated;
+        invalidateWcFullFileCaches();
         if (wcSelected && !wcEntries.some((en) => en.path === wcSelected)) {
           wcParsed.delete(wcSelected);
           wcErrors.delete(wcSelected);
@@ -19415,6 +19424,7 @@ ${GUEST_UI_LOOK_CSS}`;
       if (wcDir && sessionId) {
         wcParsed.clear();
         wcErrors.clear();
+        invalidateWcFullFileCaches();
         await scanWcSession();
       }
     } else if (activeView === "file" && fileSelPath) {

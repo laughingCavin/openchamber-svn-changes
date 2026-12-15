@@ -2260,6 +2260,17 @@ function resetWcData() { wcState = "idle"; wcEntries = null; wcError = null; wcS
 
 // 会话改动模式：只扫描本会话（含子代理）改过且位于工程内的文件——
 // 目标清单来自 journal，svn status --targets 定点查询，免全树扫描。
+// wc 清单内文件的全文缓存失效：工作副本页签的全文模式走 /read 缓存（fileContentCache），
+// 外部/AI 编辑文件后若不清，刷新只会更新 svn diff 而全文仍是旧文本（2026-12-15 实测踩中）
+function invalidateWcFullFileCaches() {
+  for (const en of wcEntries ?? []) {
+    const abs = resolvePath(en.path, wcDir);
+    if (!abs) continue;
+    fileContentCache.delete(abs);
+    fullFileErrors.delete(abs);
+  }
+}
+
 async function scanWcSession() {
   if (!wcDir || wcState === "loading") return;
   dbg("wc-scan-session", { dir: wcDir });
@@ -2303,6 +2314,7 @@ async function scanWcSession() {
     if (r.error) { wcError = r.error; dbg("wc-scan-error", { error: r.error }); wcEntries = null; paintWcLeft(); }
     else {
       wcError = null; wcEntries = r.entries ?? []; wcTruncated = !!r.truncated;
+      invalidateWcFullFileCaches(); // 扫描即失效清单内文件的全文缓存：外部/AI 编辑后全文模式不读旧文本
       // 选中调和：最新扫描清单里已不存在（被还原/删除/接管状态消失）的选中文件立即让出，
       // 右栏回到空态——否则残留上一轮的错误/详情卡片，而本会话实际已无改动（2026-12-15 实测）
       if (wcSelected && !wcEntries.some((en) => en.path === wcSelected)) {
@@ -2834,7 +2846,7 @@ async function doRefreshActiveView() {
     await loadEdits();
     if (hadBodyErr) paintEditsRight();
   }
-  else if (activeView === "wc") { if (wcDir && sessionId) { wcParsed.clear(); wcErrors.clear(); await scanWcSession(); } }
+  else if (activeView === "wc") { if (wcDir && sessionId) { wcParsed.clear(); wcErrors.clear(); invalidateWcFullFileCaches(); await scanWcSession(); } }
   else if (activeView === "file" && fileSelPath) { fileContentCache.delete(fileSelPath); selectFileView(fileSelPath); await Promise.resolve(); }
 }
 // 缓存上限：超出时淘汰最旧的键（Map 迭代按插入序）

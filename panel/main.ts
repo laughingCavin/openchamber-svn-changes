@@ -1799,25 +1799,30 @@ function copyChipEl(getText: () => string, title: string): HTMLElement {
     });
   } }, copyIcon());
 }
-// 工具栏批量复制：遍历当前过滤条件下的全部条目（随“全部位置/仅工程内”范围与其他筛选联动），路径去重逗号分隔
+// 工具栏批量复制：遍历当前过滤条件下的全部条目（随“全部位置/仅工程内”范围与其他筛选联动），路径去重逗号分隔。
+// 只输出工程内文件：跳过删除条目（2026-12-15 用户定案）、删除捕获抽出的 $ 环境变量占位路径、工程外/临时目录文件——
+// 输出目标是 svn targets / 提交清单，混入临时与不存在路径只会添乱
 function copyEditsListPaths(style: "rel" | "abs") {
   const edits = editsEntries ?? [];
   const base = dir ? dir.replace(/[\\/]+$/, "").toLowerCase() + "\\" : "";
   const out = new Set<string>();
   for (const e of edits) {
-    if (!editMatchesFilters(e)) continue;
+    if (!editMatchesFilters(e) || e.deleted) continue;
     const files = Array.isArray(e.files) ? e.files.map(String) : [];
     for (const f of files) {
+      if (f.includes("$")) continue; // 删除捕获抽出的未解析环境变量占位（如 $TEMP/opencode/x）
       const abs = resolvePath(f, dir) || f;
       const norm = abs.replace(/\//g, "\\");
-      const inProj = base && norm.toLowerCase().startsWith(base);
-      if (style === "rel" && inProj) out.add(norm.slice(base.length).replace(/\\/g, "/"));
-      else out.add(abs);
+      if (!(base && norm.toLowerCase().startsWith(base))) continue; // 仅工程内文件
+      out.add(style === "rel" ? norm.slice(base.length).replace(/\\/g, "/") : norm);
     }
   }
-  if (out.size === 0) return;
+  if (out.size === 0) {
+    void host.toast({ kind: "error", message: "当前清单没有可复制的工程内文件路径" });
+    return;
+  }
   void copyTextToClipboard(Array.from(out).join(",")).then((ok) => {
-    void host.toast({ kind: ok ? "success" : "error", message: ok ? `已复制 ${out.size} 条文件路径` : "复制失败（剪贴板不可用）" });
+    void host.toast({ kind: ok ? "success" : "error", message: ok ? `已复制 ${out.size} 条工程内文件路径` : "复制失败（剪贴板不可用）" });
   });
 }
 
@@ -1826,8 +1831,8 @@ function paintEditsLeft() {
   head.appendChild(searchBox(editsFilter, "搜索文件 / 工具…", (v) => { editsFilter = v; paintEditsBody(); if (editsGroupBy === "file") paintEditsFileRight(); else if (editsGroupBy === "turn") paintEditsTurnRight(); }));
   head.appendChild(h("span", { class: "svc-pos", title: "记录数", "data-edits-count": "1" }, String((editsEntries ?? []).length)));
   // 批量复制当前清单的文件路径（随全部位置/仅工程内范围与各筛选联动；相对=工程内相对正斜杠）
-  head.appendChild(h("button", { class: "svc-btn svc-openbtn svc-actbtn", type: "button", title: "复制当前清单的工程相对路径（逗号分隔，随当前筛选与范围）", onClick: () => copyEditsListPaths("rel") }, copyIcon(), h("span", null, "相对")));
-  head.appendChild(h("button", { class: "svc-btn svc-openbtn svc-actbtn", type: "button", title: "复制当前清单的绝对路径（逗号分隔，随当前筛选与范围）", onClick: () => copyEditsListPaths("abs") }, copyIcon(), h("span", null, "绝对")));
+  head.appendChild(h("button", { class: "svc-btn svc-openbtn svc-actbtn", type: "button", title: "复制当前清单的工程内文件相对路径（逗号分隔，随当前筛选与范围；不含临时目录与已删除）", onClick: () => copyEditsListPaths("rel") }, copyIcon(), h("span", null, "相对")));
+  head.appendChild(h("button", { class: "svc-btn svc-openbtn svc-actbtn", type: "button", title: "复制当前清单的工程内文件绝对路径（逗号分隔，随当前筛选与范围；不含临时目录与已删除）", onClick: () => copyEditsListPaths("abs") }, copyIcon(), h("span", null, "绝对")));
   // 过滤/分组工具行：分组方式（时间/类型/文件）+ 类型过滤 + 日期过滤 + 位置过滤
   const bar = h("div", { style: "flex:1 1 100%;display:flex;gap:4px;flex-wrap:wrap;align-items:center;min-width:0" });
   // 重新分组后右栏也要跟着切换视图；改过滤条件时按文件模式的轮次回放要同步刷新
@@ -1887,7 +1892,7 @@ function paintEditsBody() {
       h("div", { class: "svc-card-meta" },
         h("span", { class: "svc-act svc-act-" + badge.cls }, badge.letter),
         h("span", { class: "svc-card-path", title: files[0] ?? "" }, nameText),
-        files.length ? copyChipEl(() => filePathsText(files), "复制此条目的文件路径（工程内相对 / 工程外绝对，多文件逗号分隔）") : null,
+        files.length && !e.deleted ? copyChipEl(() => filePathsText(files), "复制此条目的文件路径（工程内相对 / 工程外绝对，多文件逗号分隔）") : null,
         childTagEl(e),
         (st.added || st.deleted) ? statSpan(st.added, st.deleted) : (e.deleted ? h("span", { class: "svc-note", style: "padding:0" }, "已删除") : null),
         h("span", { class: "svc-when", title: fullTime(Number(e.ts)) }, smartWhen(Number(e.ts)))));

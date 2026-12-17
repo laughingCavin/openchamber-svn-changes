@@ -18026,19 +18026,22 @@ ${GUEST_UI_LOOK_CSS}`;
     const base2 = dir ? dir.replace(/[\\/]+$/, "").toLowerCase() + "\\" : "";
     const out = /* @__PURE__ */ new Set();
     for (const e of edits) {
-      if (!editMatchesFilters(e)) continue;
+      if (!editMatchesFilters(e) || e.deleted) continue;
       const files = Array.isArray(e.files) ? e.files.map(String) : [];
       for (const f of files) {
+        if (f.includes("$")) continue;
         const abs = resolvePath(f, dir) || f;
         const norm = abs.replace(/\//g, "\\");
-        const inProj = base2 && norm.toLowerCase().startsWith(base2);
-        if (style === "rel" && inProj) out.add(norm.slice(base2.length).replace(/\\/g, "/"));
-        else out.add(abs);
+        if (!(base2 && norm.toLowerCase().startsWith(base2))) continue;
+        out.add(style === "rel" ? norm.slice(base2.length).replace(/\\/g, "/") : norm);
       }
     }
-    if (out.size === 0) return;
+    if (out.size === 0) {
+      void host.toast({ kind: "error", message: "\u5F53\u524D\u6E05\u5355\u6CA1\u6709\u53EF\u590D\u5236\u7684\u5DE5\u7A0B\u5185\u6587\u4EF6\u8DEF\u5F84" });
+      return;
+    }
     void copyTextToClipboard(Array.from(out).join(",")).then((ok) => {
-      void host.toast({ kind: ok ? "success" : "error", message: ok ? `\u5DF2\u590D\u5236 ${out.size} \u6761\u6587\u4EF6\u8DEF\u5F84` : "\u590D\u5236\u5931\u8D25\uFF08\u526A\u8D34\u677F\u4E0D\u53EF\u7528\uFF09" });
+      void host.toast({ kind: ok ? "success" : "error", message: ok ? `\u5DF2\u590D\u5236 ${out.size} \u6761\u5DE5\u7A0B\u5185\u6587\u4EF6\u8DEF\u5F84` : "\u590D\u5236\u5931\u8D25\uFF08\u526A\u8D34\u677F\u4E0D\u53EF\u7528\uFF09" });
     });
   }
   function paintEditsLeft() {
@@ -18050,8 +18053,8 @@ ${GUEST_UI_LOOK_CSS}`;
       else if (editsGroupBy === "turn") paintEditsTurnRight();
     }));
     head.appendChild(h("span", { class: "svc-pos", title: "\u8BB0\u5F55\u6570", "data-edits-count": "1" }, String((editsEntries ?? []).length)));
-    head.appendChild(h("button", { class: "svc-btn svc-openbtn svc-actbtn", type: "button", title: "\u590D\u5236\u5F53\u524D\u6E05\u5355\u7684\u5DE5\u7A0B\u76F8\u5BF9\u8DEF\u5F84\uFF08\u9017\u53F7\u5206\u9694\uFF0C\u968F\u5F53\u524D\u7B5B\u9009\u4E0E\u8303\u56F4\uFF09", onClick: () => copyEditsListPaths("rel") }, copyIcon(), h("span", null, "\u76F8\u5BF9")));
-    head.appendChild(h("button", { class: "svc-btn svc-openbtn svc-actbtn", type: "button", title: "\u590D\u5236\u5F53\u524D\u6E05\u5355\u7684\u7EDD\u5BF9\u8DEF\u5F84\uFF08\u9017\u53F7\u5206\u9694\uFF0C\u968F\u5F53\u524D\u7B5B\u9009\u4E0E\u8303\u56F4\uFF09", onClick: () => copyEditsListPaths("abs") }, copyIcon(), h("span", null, "\u7EDD\u5BF9")));
+    head.appendChild(h("button", { class: "svc-btn svc-openbtn svc-actbtn", type: "button", title: "\u590D\u5236\u5F53\u524D\u6E05\u5355\u7684\u5DE5\u7A0B\u5185\u6587\u4EF6\u76F8\u5BF9\u8DEF\u5F84\uFF08\u9017\u53F7\u5206\u9694\uFF0C\u968F\u5F53\u524D\u7B5B\u9009\u4E0E\u8303\u56F4\uFF1B\u4E0D\u542B\u4E34\u65F6\u76EE\u5F55\u4E0E\u5DF2\u5220\u9664\uFF09", onClick: () => copyEditsListPaths("rel") }, copyIcon(), h("span", null, "\u76F8\u5BF9")));
+    head.appendChild(h("button", { class: "svc-btn svc-openbtn svc-actbtn", type: "button", title: "\u590D\u5236\u5F53\u524D\u6E05\u5355\u7684\u5DE5\u7A0B\u5185\u6587\u4EF6\u7EDD\u5BF9\u8DEF\u5F84\uFF08\u9017\u53F7\u5206\u9694\uFF0C\u968F\u5F53\u524D\u7B5B\u9009\u4E0E\u8303\u56F4\uFF1B\u4E0D\u542B\u4E34\u65F6\u76EE\u5F55\u4E0E\u5DF2\u5220\u9664\uFF09", onClick: () => copyEditsListPaths("abs") }, copyIcon(), h("span", null, "\u7EDD\u5BF9")));
     const bar = h("div", { style: "flex:1 1 100%;display:flex;gap:4px;flex-wrap:wrap;align-items:center;min-width:0" });
     const refilter = (apply) => {
       apply();
@@ -18171,7 +18174,7 @@ ${GUEST_UI_LOOK_CSS}`;
           { class: "svc-card-meta" },
           h("span", { class: "svc-act svc-act-" + badge.cls }, badge.letter),
           h("span", { class: "svc-card-path", title: files[0] ?? "" }, nameText),
-          files.length ? copyChipEl(() => filePathsText(files), "\u590D\u5236\u6B64\u6761\u76EE\u7684\u6587\u4EF6\u8DEF\u5F84\uFF08\u5DE5\u7A0B\u5185\u76F8\u5BF9 / \u5DE5\u7A0B\u5916\u7EDD\u5BF9\uFF0C\u591A\u6587\u4EF6\u9017\u53F7\u5206\u9694\uFF09") : null,
+          files.length && !e.deleted ? copyChipEl(() => filePathsText(files), "\u590D\u5236\u6B64\u6761\u76EE\u7684\u6587\u4EF6\u8DEF\u5F84\uFF08\u5DE5\u7A0B\u5185\u76F8\u5BF9 / \u5DE5\u7A0B\u5916\u7EDD\u5BF9\uFF0C\u591A\u6587\u4EF6\u9017\u53F7\u5206\u9694\uFF09") : null,
           childTagEl(e),
           st.added || st.deleted ? statSpan(st.added, st.deleted) : e.deleted ? h("span", { class: "svc-note", style: "padding:0" }, "\u5DF2\u5220\u9664") : null,
           h("span", { class: "svc-when", title: fullTime(Number(e.ts)) }, smartWhen(Number(e.ts)))

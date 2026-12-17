@@ -1773,10 +1773,61 @@ function editFileKey(e: AnyRecord): string {
   return files.length ? resolvePath(files[0], dir) : "(未解析到文件路径)";
 }
 
+// ---------- 路径复制（AI 每次改动页签，2026-12-15） ----------
+// 单文件路径文本：工程内取相对路径（正斜杠），工程外/无法解析取原路径；多文件逗号分隔去重
+function filePathsText(files: string[]): string {
+  const base = dir ? dir.replace(/[\\/]+$/, "").toLowerCase() + "\\" : "";
+  const out = new Set<string>();
+  for (const f of files) {
+    if (!f) continue;
+    const abs = resolvePath(f, dir) || f;
+    const norm = abs.replace(/\//g, "\\");
+    if (base && norm.toLowerCase().startsWith(base)) out.add(norm.slice(base.length).replace(/\\/g, "/"));
+    else out.add(abs);
+  }
+  return Array.from(out).join(",");
+}
+// 条目级复制 chip：span 承载（卡片本身是 button，避免 button 嵌套 button 的解析/焦点怪癖），
+// stopPropagation 防止触发卡片打开 diff；文本为空时点击无操作
+function copyChipEl(getText: () => string, title: string): HTMLElement {
+  return h("span", { class: "svc-copychip", title, onClick: (ev: Event) => {
+    ev.stopPropagation();
+    const text = getText();
+    if (!text) return;
+    void copyTextToClipboard(text).then((ok) => {
+      void host.toast({ kind: ok ? "success" : "error", message: ok ? "已复制文件路径" : "复制失败（剪贴板不可用）" });
+    });
+  } }, copyIcon());
+}
+// 工具栏批量复制：遍历当前过滤条件下的全部条目（随“全部位置/仅工程内”范围与其他筛选联动），路径去重逗号分隔
+function copyEditsListPaths(style: "rel" | "abs") {
+  const edits = editsEntries ?? [];
+  const base = dir ? dir.replace(/[\\/]+$/, "").toLowerCase() + "\\" : "";
+  const out = new Set<string>();
+  for (const e of edits) {
+    if (!editMatchesFilters(e)) continue;
+    const files = Array.isArray(e.files) ? e.files.map(String) : [];
+    for (const f of files) {
+      const abs = resolvePath(f, dir) || f;
+      const norm = abs.replace(/\//g, "\\");
+      const inProj = base && norm.toLowerCase().startsWith(base);
+      if (style === "rel" && inProj) out.add(norm.slice(base.length).replace(/\\/g, "/"));
+      else out.add(abs);
+    }
+  }
+  if (out.size === 0) return;
+  void copyTextToClipboard(Array.from(out).join(",")).then((ok) => {
+    void host.toast({ kind: ok ? "success" : "error", message: ok ? `已复制 ${out.size} 条文件路径` : "复制失败（剪贴板不可用）" });
+  });
+}
+
 function paintEditsLeft() {
   const { head } = leftPanel(editsLeft);
   head.appendChild(searchBox(editsFilter, "搜索文件 / 工具…", (v) => { editsFilter = v; paintEditsBody(); if (editsGroupBy === "file") paintEditsFileRight(); else if (editsGroupBy === "turn") paintEditsTurnRight(); }));
   head.appendChild(h("span", { class: "svc-pos", title: "记录数", "data-edits-count": "1" }, String((editsEntries ?? []).length)));
+  // 批量复制当前清单的文件路径（随全部位置/仅工程内范围与各筛选联动；相对=工程内相对正斜杠）
+  head.appendChild(h("button", { class: "svc-btn svc-openbtn svc-actbtn", type: "button", title: "复制当前清单的工程相对路径（逗号分隔，随当前筛选与范围）", onClick: () => copyEditsListPaths("rel") }, copyIcon(), h("span", null, "相对")));
+  head.appendChild(h("button", { class: "svc-btn svc-openbtn svc-actbtn", type: "button", title: "复制当前清单的绝对路径（逗号分隔，随当前筛选与范围）", onClick: () => copyEditsListPaths("abs") }, copyIcon(), h("span", null, "绝对")));
   // 过滤/分组工具行：分组方式（时间/类型/文件）+ 类型过滤 + 日期过滤 + 位置过滤
   const bar = h("div", { style: "flex:1 1 100%;display:flex;gap:4px;flex-wrap:wrap;align-items:center;min-width:0" });
   // 重新分组后右栏也要跟着切换视图；改过滤条件时按文件模式的轮次回放要同步刷新
@@ -1836,6 +1887,7 @@ function paintEditsBody() {
       h("div", { class: "svc-card-meta" },
         h("span", { class: "svc-act svc-act-" + badge.cls }, badge.letter),
         h("span", { class: "svc-card-path", title: files[0] ?? "" }, nameText),
+        files.length ? copyChipEl(() => filePathsText(files), "复制此条目的文件路径（工程内相对 / 工程外绝对，多文件逗号分隔）") : null,
         childTagEl(e),
         (st.added || st.deleted) ? statSpan(st.added, st.deleted) : (e.deleted ? h("span", { class: "svc-note", style: "padding:0" }, "已删除") : null),
         h("span", { class: "svc-when", title: fullTime(Number(e.ts)) }, smartWhen(Number(e.ts)))));
@@ -1866,6 +1918,7 @@ function paintEditsBody() {
         h("div", { class: "svc-card-meta" },
           h("span", { class: "svc-act svc-act-" + act.cls }, act.letter),
           h("span", { class: "svc-card-path", title: key }, sp.name),
+          copyChipEl(() => filePathsText([key]), "复制此文件的路径（工程内相对 / 工程外绝对）"),
           agents.length ? h("span", { class: "svc-childtag", title: "子会话参与：" + agents.join("、") }, agents.join("、")) : null,
           h("span", { class: "svc-pos" }, idxs.length + " 轮"),
           (added || deleted) ? statSpan(added, deleted) : null,
@@ -1907,6 +1960,7 @@ function paintEditsBody() {
       const card = h("button", { class: "svc-card" + (turnSelKey === t.key ? " svc-on" : ""), type: "button", "data-t": t.key, title: `第 ${num} 轮 · ${fullTime(Number(last.ts))} – ${fullTime(Number(first.ts))}${kindText ? ` · ${kindText}` : ""}${child}`, onClick: () => { turnSelKey = t.key; editsSelected = null; editsActiveFile = 0; paintEditsBody(); paintEditsTurnRight(); trackViewStateChange(sessionId, true); } },
         h("div", { class: "svc-card-meta" },
           h("span", { class: "svc-card-path", title: kindText }, `第 ${num} 轮 · ${idxs.length} 条 · ${fileCount} 文件`),
+          copyChipEl(() => filePathsText(files), "复制此轮次的全部文件路径（工程内相对 / 工程外绝对，逗号分隔）"),
           childTagEl(first),
           (added || deleted) ? statSpan(added, deleted) : null,
           h("span", { class: "svc-when", title: timeRange }, smartWhenSec(Number(first.ts)))));

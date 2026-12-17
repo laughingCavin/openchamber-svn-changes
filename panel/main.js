@@ -17999,6 +17999,48 @@ ${GUEST_UI_LOOK_CSS}`;
     const files = Array.isArray(e.files) && e.files.length ? e.files.map(String) : [];
     return files.length ? resolvePath(files[0], dir) : "(\u672A\u89E3\u6790\u5230\u6587\u4EF6\u8DEF\u5F84)";
   }
+  function filePathsText(files) {
+    const base2 = dir ? dir.replace(/[\\/]+$/, "").toLowerCase() + "\\" : "";
+    const out = /* @__PURE__ */ new Set();
+    for (const f of files) {
+      if (!f) continue;
+      const abs = resolvePath(f, dir) || f;
+      const norm = abs.replace(/\//g, "\\");
+      if (base2 && norm.toLowerCase().startsWith(base2)) out.add(norm.slice(base2.length).replace(/\\/g, "/"));
+      else out.add(abs);
+    }
+    return Array.from(out).join(",");
+  }
+  function copyChipEl(getText, title) {
+    return h("span", { class: "svc-copychip", title, onClick: (ev) => {
+      ev.stopPropagation();
+      const text2 = getText();
+      if (!text2) return;
+      void copyTextToClipboard(text2).then((ok) => {
+        void host.toast({ kind: ok ? "success" : "error", message: ok ? "\u5DF2\u590D\u5236\u6587\u4EF6\u8DEF\u5F84" : "\u590D\u5236\u5931\u8D25\uFF08\u526A\u8D34\u677F\u4E0D\u53EF\u7528\uFF09" });
+      });
+    } }, copyIcon());
+  }
+  function copyEditsListPaths(style) {
+    const edits = editsEntries ?? [];
+    const base2 = dir ? dir.replace(/[\\/]+$/, "").toLowerCase() + "\\" : "";
+    const out = /* @__PURE__ */ new Set();
+    for (const e of edits) {
+      if (!editMatchesFilters(e)) continue;
+      const files = Array.isArray(e.files) ? e.files.map(String) : [];
+      for (const f of files) {
+        const abs = resolvePath(f, dir) || f;
+        const norm = abs.replace(/\//g, "\\");
+        const inProj = base2 && norm.toLowerCase().startsWith(base2);
+        if (style === "rel" && inProj) out.add(norm.slice(base2.length).replace(/\\/g, "/"));
+        else out.add(abs);
+      }
+    }
+    if (out.size === 0) return;
+    void copyTextToClipboard(Array.from(out).join(",")).then((ok) => {
+      void host.toast({ kind: ok ? "success" : "error", message: ok ? `\u5DF2\u590D\u5236 ${out.size} \u6761\u6587\u4EF6\u8DEF\u5F84` : "\u590D\u5236\u5931\u8D25\uFF08\u526A\u8D34\u677F\u4E0D\u53EF\u7528\uFF09" });
+    });
+  }
   function paintEditsLeft() {
     const { head } = leftPanel(editsLeft);
     head.appendChild(searchBox(editsFilter, "\u641C\u7D22\u6587\u4EF6 / \u5DE5\u5177\u2026", (v2) => {
@@ -18008,6 +18050,8 @@ ${GUEST_UI_LOOK_CSS}`;
       else if (editsGroupBy === "turn") paintEditsTurnRight();
     }));
     head.appendChild(h("span", { class: "svc-pos", title: "\u8BB0\u5F55\u6570", "data-edits-count": "1" }, String((editsEntries ?? []).length)));
+    head.appendChild(h("button", { class: "svc-btn svc-openbtn svc-actbtn", type: "button", title: "\u590D\u5236\u5F53\u524D\u6E05\u5355\u7684\u5DE5\u7A0B\u76F8\u5BF9\u8DEF\u5F84\uFF08\u9017\u53F7\u5206\u9694\uFF0C\u968F\u5F53\u524D\u7B5B\u9009\u4E0E\u8303\u56F4\uFF09", onClick: () => copyEditsListPaths("rel") }, copyIcon(), h("span", null, "\u76F8\u5BF9")));
+    head.appendChild(h("button", { class: "svc-btn svc-openbtn svc-actbtn", type: "button", title: "\u590D\u5236\u5F53\u524D\u6E05\u5355\u7684\u7EDD\u5BF9\u8DEF\u5F84\uFF08\u9017\u53F7\u5206\u9694\uFF0C\u968F\u5F53\u524D\u7B5B\u9009\u4E0E\u8303\u56F4\uFF09", onClick: () => copyEditsListPaths("abs") }, copyIcon(), h("span", null, "\u7EDD\u5BF9")));
     const bar = h("div", { style: "flex:1 1 100%;display:flex;gap:4px;flex-wrap:wrap;align-items:center;min-width:0" });
     const refilter = (apply) => {
       apply();
@@ -18127,6 +18171,7 @@ ${GUEST_UI_LOOK_CSS}`;
           { class: "svc-card-meta" },
           h("span", { class: "svc-act svc-act-" + badge.cls }, badge.letter),
           h("span", { class: "svc-card-path", title: files[0] ?? "" }, nameText),
+          files.length ? copyChipEl(() => filePathsText(files), "\u590D\u5236\u6B64\u6761\u76EE\u7684\u6587\u4EF6\u8DEF\u5F84\uFF08\u5DE5\u7A0B\u5185\u76F8\u5BF9 / \u5DE5\u7A0B\u5916\u7EDD\u5BF9\uFF0C\u591A\u6587\u4EF6\u9017\u53F7\u5206\u9694\uFF09") : null,
           childTagEl(e),
           st.added || st.deleted ? statSpan(st.added, st.deleted) : e.deleted ? h("span", { class: "svc-note", style: "padding:0" }, "\u5DF2\u5220\u9664") : null,
           h("span", { class: "svc-when", title: fullTime(Number(e.ts)) }, smartWhen(Number(e.ts)))
@@ -18173,6 +18218,7 @@ ${GUEST_UI_LOOK_CSS}`;
             { class: "svc-card-meta" },
             h("span", { class: "svc-act svc-act-" + act.cls }, act.letter),
             h("span", { class: "svc-card-path", title: key }, sp.name),
+            copyChipEl(() => filePathsText([key]), "\u590D\u5236\u6B64\u6587\u4EF6\u7684\u8DEF\u5F84\uFF08\u5DE5\u7A0B\u5185\u76F8\u5BF9 / \u5DE5\u7A0B\u5916\u7EDD\u5BF9\uFF09"),
             agents.length ? h("span", { class: "svc-childtag", title: "\u5B50\u4F1A\u8BDD\u53C2\u4E0E\uFF1A" + agents.join("\u3001") }, agents.join("\u3001")) : null,
             h("span", { class: "svc-pos" }, idxs.length + " \u8F6E"),
             added || deleted ? statSpan(added, deleted) : null,
@@ -18226,6 +18272,7 @@ ${GUEST_UI_LOOK_CSS}`;
             "div",
             { class: "svc-card-meta" },
             h("span", { class: "svc-card-path", title: kindText }, `\u7B2C ${num} \u8F6E \xB7 ${idxs.length} \u6761 \xB7 ${fileCount} \u6587\u4EF6`),
+            copyChipEl(() => filePathsText(files), "\u590D\u5236\u6B64\u8F6E\u6B21\u7684\u5168\u90E8\u6587\u4EF6\u8DEF\u5F84\uFF08\u5DE5\u7A0B\u5185\u76F8\u5BF9 / \u5DE5\u7A0B\u5916\u7EDD\u5BF9\uFF0C\u9017\u53F7\u5206\u9694\uFF09"),
             childTagEl(first),
             added || deleted ? statSpan(added, deleted) : null,
             h("span", { class: "svc-when", title: timeRange }, smartWhenSec(Number(first.ts)))

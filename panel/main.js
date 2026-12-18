@@ -18893,10 +18893,9 @@ ${GUEST_UI_LOOK_CSS}`;
         wcGroupBy = "tree";
       }) }
     ]);
-    if (wcGroupBy === "tree" && !wcFilter.trim()) {
-      refreshWcTreeDirKeys();
+    if (wcGroupBy === "tree") {
       const allCollapsed = wcTreeDirKeys.length > 0 && wcTreeDirKeys.every((k) => wcTreeCollapsed.get(k) === true);
-      bar.appendChild(h("button", { class: "svc-btn svc-chiptgl", type: "button", title: allCollapsed ? "\u5C55\u5F00\u5168\u90E8\u76EE\u5F55" : "\u6298\u53E0\u5168\u90E8\u76EE\u5F55", onClick: () => {
+      bar.appendChild(h("button", { class: "svc-btn svc-chiptgl", type: "button", "data-tree-toggle": "1", disabled: !!wcFilter.trim(), title: wcFilter.trim() ? "\u641C\u7D22\u6001\u4E0B\u76EE\u5F55\u6811\u5F3A\u5236\u5C55\u5F00\uFF0C\u6E05\u7A7A\u641C\u7D22\u540E\u53EF\u6298\u53E0" : allCollapsed ? "\u5C55\u5F00\u5168\u90E8\u76EE\u5F55" : "\u6298\u53E0\u5168\u90E8\u76EE\u5F55", onClick: () => {
         if (allCollapsed) wcTreeCollapsed.clear();
         else for (const k of wcTreeDirKeys) wcTreeCollapsed.set(k, true);
         paintWcLeft();
@@ -19079,7 +19078,15 @@ ${GUEST_UI_LOOK_CSS}`;
     const forceExpand = !!wcFilter.trim();
     const defaultExpandAll = shown.length <= 30;
     if (wcGroupBy === "tree") {
+      refreshWcTreeDirKeys();
       renderWcTree(body, shown, forceExpand);
+      const tgl = wcLeft.querySelector("[data-tree-toggle]");
+      if (tgl) {
+        const allCollapsed = wcTreeDirKeys.length > 0 && wcTreeDirKeys.every((k) => wcTreeCollapsed.get(k) === true);
+        tgl.disabled = forceExpand;
+        tgl.textContent = allCollapsed ? "\u5C55\u5F00\u5168\u90E8" : "\u6298\u53E0\u5168\u90E8";
+        tgl.title = forceExpand ? "\u641C\u7D22\u6001\u4E0B\u76EE\u5F55\u6811\u5F3A\u5236\u5C55\u5F00\uFF0C\u6E05\u7A7A\u641C\u7D22\u540E\u53EF\u6298\u53E0" : allCollapsed ? "\u5C55\u5F00\u5168\u90E8\u76EE\u5F55" : "\u6298\u53E0\u5168\u90E8\u76EE\u5F55";
+      }
     } else if (wcGroupBy === "dir") {
       const byDir = /* @__PURE__ */ new Map();
       for (const en of shown) {

@@ -2461,12 +2461,12 @@ function paintWcLeft() {
     { label: "按目录", on: wcGroupBy === "dir", onClick: () => refilter(() => { wcGroupBy = "dir"; }) },
     { label: "目录树", on: wcGroupBy === "tree", onClick: () => refilter(() => { wcGroupBy = "tree"; }) },
   ]);
-  // 目录树专用：折叠/展开全部一键切换（两态；单目录手动折叠仍各自记忆，搜索态强制全展时隐藏）。
-  // 标签实时计算（不维护展开/折叠标志）：全树键都有折叠记忆才显示「展开全部」，否则「折叠全部」（七审 RISK-2）
-  if (wcGroupBy === "tree" && !wcFilter.trim()) {
-    refreshWcTreeDirKeys();
+  // 目录树专用：折叠/展开全部一键切换（两态；单目录手动折叠仍各自记忆）。
+  // 搜索态不隐藏只禁用——搜索框回调只重绘列表主体，若按搜索条件增删按钮会残留旧状态
+  // （点击后 paintWcLeft 按新条件重绘，按钮“直接消失”，2026-12-18 实测）；禁用态由 paintWcBody 按 forceExpand 同步
+  if (wcGroupBy === "tree") {
     const allCollapsed = wcTreeDirKeys.length > 0 && wcTreeDirKeys.every((k) => wcTreeCollapsed.get(k) === true);
-    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl", type: "button", title: allCollapsed ? "展开全部目录" : "折叠全部目录", onClick: () => {
+    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl", type: "button", "data-tree-toggle": "1", disabled: !!wcFilter.trim(), title: wcFilter.trim() ? "搜索态下目录树强制展开，清空搜索后可折叠" : (allCollapsed ? "展开全部目录" : "折叠全部目录"), onClick: () => {
       if (allCollapsed) wcTreeCollapsed.clear(); // 展开全部 = 清空折叠记忆（默认即全展开）
       else for (const k of wcTreeDirKeys) wcTreeCollapsed.set(k, true);
       paintWcLeft();
@@ -2632,7 +2632,16 @@ function paintWcBody() {
   const forceExpand = !!wcFilter.trim();
   const defaultExpandAll = shown.length <= 30;
   if (wcGroupBy === "tree") {
+    refreshWcTreeDirKeys();
     renderWcTree(body, shown, forceExpand);
+    // 同步折叠/展开全部按钮的禁用态与标签（搜索框回调只重绘 body，按钮状态在此跟随）
+    const tgl = wcLeft.querySelector("[data-tree-toggle]") as HTMLButtonElement | null;
+    if (tgl) {
+      const allCollapsed = wcTreeDirKeys.length > 0 && wcTreeDirKeys.every((k) => wcTreeCollapsed.get(k) === true);
+      tgl.disabled = forceExpand;
+      tgl.textContent = allCollapsed ? "展开全部" : "折叠全部";
+      tgl.title = forceExpand ? "搜索态下目录树强制展开，清空搜索后可折叠" : (allCollapsed ? "展开全部目录" : "折叠全部目录");
+    }
   } else if (wcGroupBy === "dir") {
     const byDir = new Map<string, Array<{ path: string; item: string }>>();
     for (const en of shown) {

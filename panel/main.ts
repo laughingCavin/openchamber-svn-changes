@@ -997,6 +997,8 @@ let wcActiveFile = 0;
 const wcParsed = new Map<string, File[]>();
 const wcErrors = new Map<string, string>();
 const wcTreeCollapsed = new Map<string, boolean>();
+let wcTreeAllCollapsed = false; // 目录树“折叠全部/展开全部”按钮的两态（单目录手动折叠仍各自记忆）
+let wcTreeDirKeys: string[] = []; // 最近一次目录树渲染出的目录键（供折叠/展开全部批量操作）
 let wcDiffLoading = false;
 
 function relTo(p: string, base: string | null): string {
@@ -2315,7 +2317,7 @@ function paintEditsFileRight() {
 }
 
 // ---------- wc view ----------
-function resetWcData() { wcState = "idle"; wcEntries = null; wcError = null; wcSelected = null; wcDiffPending = null; wcScanSeq++; wcDiffSeq++; wcParsed.clear(); wcErrors.clear(); wcDiffLoading = false; }
+function resetWcData() { wcState = "idle"; wcEntries = null; wcError = null; wcSelected = null; wcDiffPending = null; wcScanSeq++; wcDiffSeq++; wcParsed.clear(); wcErrors.clear(); wcDiffLoading = false; wcTreeAllCollapsed = false; wcTreeDirKeys = []; }
 
 // 会话改动模式：只扫描本会话（含子代理）改过且位于工程内的文件——
 // 目标清单来自 journal，svn status --targets 定点查询，免全树扫描。
@@ -2455,6 +2457,10 @@ function paintWcLeft() {
     { label: "按目录", on: wcGroupBy === "dir", onClick: () => refilter(() => { wcGroupBy = "dir"; }) },
     { label: "目录树", on: wcGroupBy === "tree", onClick: () => refilter(() => { wcGroupBy = "tree"; }) },
   ]);
+  // 目录树专用：折叠/展开全部一键切换（两态；单目录手动折叠仍各自记忆，搜索态强制全展时隐藏）
+  if (wcGroupBy === "tree" && !wcFilter.trim()) {
+    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl", type: "button", title: wcTreeAllCollapsed ? "展开全部目录" : "折叠全部目录", onClick: () => { wcTreeAllCollapsed = !wcTreeAllCollapsed; for (const k of wcTreeDirKeys) wcTreeCollapsed.set(k, wcTreeAllCollapsed); paintWcLeft(); } }, wcTreeAllCollapsed ? "展开全部" : "折叠全部"));
+  }
   const presentKinds = new Set(wcEntries.map((en) => normWcKind(en.item)));
   const filterItems: Array<{ label: string; on: boolean; onClick: () => void }> = [
     { label: "全部", on: wcTypeFilter === "all", onClick: () => refilter(() => { wcTypeFilter = "all"; }) },
@@ -2485,7 +2491,7 @@ type WcTreeNode = {
 };
 
 // 构造紧凑目录树：单链空目录自动压缩为一行（如 src/main/java），贴合 IDEA / TortoiseSVN 变更树习惯
-function renderWcTree(body: HTMLElement, shown: Array<{ path: string; item: string }>, forceExpand: boolean, defaultExpandAll: boolean) {
+function renderWcTree(body: HTMLElement, shown: Array<{ path: string; item: string }>, forceExpand: boolean) {
   const rootNode: WcTreeNode = { name: "", fullPath: "", dirs: new Map(), files: [], count: 0 };
   for (const en of shown) {
     const rel = relTo(en.path, wcDir).replace(/\\/g, "/").replace(/^\/+/, "");
@@ -2531,14 +2537,12 @@ function renderWcTree(body: HTMLElement, shown: Array<{ path: string; item: stri
         h("span", { class: "svc-card-path" }, item.name))));
   };
 
-  let firstTopDir = true;
   const walk = (node: WcTreeNode, depth: number) => {
     const sortedDirs = Array.from(node.dirs.values()).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
     for (const d of sortedDirs) {
-      // 文件数 ≤30 时默认全展；超出时顶层首组展开、其余默认收起；搜索态强制全展
-      const defaultCollapsed = defaultExpandAll ? false : (depth === 0 ? !firstTopDir : true);
-      if (depth === 0) firstTopDir = false;
-      const collapsed = forceExpand ? false : (wcTreeCollapsed.get(d.fullPath) ?? defaultCollapsed);
+      // 默认全部展开（2026-12-15 用户定案）；手动折叠记忆优先，搜索态强制全展
+      const collapsed = forceExpand ? false : (wcTreeCollapsed.get(d.fullPath) ?? false);
+      wcTreeDirKeys.push(d.fullPath);
       const pad = 6 + depth * 14;
       body.appendChild(h("button", { class: "svc-tree-dir", type: "button", style: `padding-left:${pad}px`, title: `${d.fullPath}（${d.count} 个文件）`, onClick: () => { if (forceExpand) return; wcTreeCollapsed.set(d.fullPath, !collapsed); paintWcBody(); } },
         h("span", { class: "svc-chev" + (collapsed ? " svc-chev-off" : "") }, "▾"),
@@ -2550,6 +2554,7 @@ function renderWcTree(body: HTMLElement, shown: Array<{ path: string; item: stri
     const sortedFiles = [...node.files].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
     for (const f of sortedFiles) renderFileRow(f, depth);
   };
+  wcTreeDirKeys = [];
   walk(rootNode, 0);
 }
 
@@ -2572,7 +2577,7 @@ function paintWcBody() {
   const forceExpand = !!wcFilter.trim();
   const defaultExpandAll = shown.length <= 30;
   if (wcGroupBy === "tree") {
-    renderWcTree(body, shown, forceExpand, defaultExpandAll);
+    renderWcTree(body, shown, forceExpand);
   } else if (wcGroupBy === "dir") {
     const byDir = new Map<string, Array<{ path: string; item: string }>>();
     for (const en of shown) {

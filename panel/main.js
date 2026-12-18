@@ -17127,6 +17127,8 @@ ${GUEST_UI_LOOK_CSS}`;
   var wcParsed = /* @__PURE__ */ new Map();
   var wcErrors = /* @__PURE__ */ new Map();
   var wcTreeCollapsed = /* @__PURE__ */ new Map();
+  var wcTreeAllCollapsed = false;
+  var wcTreeDirKeys = [];
   var wcDiffLoading = false;
   function relTo(p, base2) {
     if (!base2) return p;
@@ -18728,6 +18730,8 @@ ${GUEST_UI_LOOK_CSS}`;
     wcParsed.clear();
     wcErrors.clear();
     wcDiffLoading = false;
+    wcTreeAllCollapsed = false;
+    wcTreeDirKeys = [];
   }
   function invalidateWcFullFileCaches() {
     for (const en of wcEntries ?? []) {
@@ -18888,6 +18892,13 @@ ${GUEST_UI_LOOK_CSS}`;
         wcGroupBy = "tree";
       }) }
     ]);
+    if (wcGroupBy === "tree" && !wcFilter.trim()) {
+      bar.appendChild(h("button", { class: "svc-btn svc-chiptgl", type: "button", title: wcTreeAllCollapsed ? "\u5C55\u5F00\u5168\u90E8\u76EE\u5F55" : "\u6298\u53E0\u5168\u90E8\u76EE\u5F55", onClick: () => {
+        wcTreeAllCollapsed = !wcTreeAllCollapsed;
+        for (const k of wcTreeDirKeys) wcTreeCollapsed.set(k, wcTreeAllCollapsed);
+        paintWcLeft();
+      } }, wcTreeAllCollapsed ? "\u5C55\u5F00\u5168\u90E8" : "\u6298\u53E0\u5168\u90E8"));
+    }
     const presentKinds = new Set(wcEntries.map((en) => normWcKind(en.item)));
     const filterItems = [
       { label: "\u5168\u90E8", on: wcTypeFilter === "all", onClick: () => refilter(() => {
@@ -18922,7 +18933,7 @@ ${GUEST_UI_LOOK_CSS}`;
     head.appendChild(bar);
     paintWcBody();
   }
-  function renderWcTree(body, shown, forceExpand, defaultExpandAll) {
+  function renderWcTree(body, shown, forceExpand) {
     const rootNode = { name: "", fullPath: "", dirs: /* @__PURE__ */ new Map(), files: [], count: 0 };
     for (const en of shown) {
       const rel = relTo(en.path, wcDir).replace(/\\/g, "/").replace(/^\/+/, "");
@@ -18974,13 +18985,11 @@ ${GUEST_UI_LOOK_CSS}`;
         )
       ));
     };
-    let firstTopDir = true;
     const walk = (node, depth) => {
       const sortedDirs = Array.from(node.dirs.values()).sort((a, b) => a.name.localeCompare(b.name, void 0, { sensitivity: "base" }));
       for (const d of sortedDirs) {
-        const defaultCollapsed = defaultExpandAll ? false : depth === 0 ? !firstTopDir : true;
-        if (depth === 0) firstTopDir = false;
-        const collapsed = forceExpand ? false : wcTreeCollapsed.get(d.fullPath) ?? defaultCollapsed;
+        const collapsed = forceExpand ? false : wcTreeCollapsed.get(d.fullPath) ?? false;
+        wcTreeDirKeys.push(d.fullPath);
         const pad = 6 + depth * 14;
         body.appendChild(h(
           "button",
@@ -18999,6 +19008,7 @@ ${GUEST_UI_LOOK_CSS}`;
       const sortedFiles = [...node.files].sort((a, b) => a.name.localeCompare(b.name, void 0, { sensitivity: "base" }));
       for (const f of sortedFiles) renderFileRow(f, depth);
     };
+    wcTreeDirKeys = [];
     walk(rootNode, 0);
   }
   function paintWcBody() {
@@ -19024,7 +19034,7 @@ ${GUEST_UI_LOOK_CSS}`;
     const forceExpand = !!wcFilter.trim();
     const defaultExpandAll = shown.length <= 30;
     if (wcGroupBy === "tree") {
-      renderWcTree(body, shown, forceExpand, defaultExpandAll);
+      renderWcTree(body, shown, forceExpand);
     } else if (wcGroupBy === "dir") {
       const byDir = /* @__PURE__ */ new Map();
       for (const en of shown) {

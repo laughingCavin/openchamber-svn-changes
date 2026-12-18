@@ -17127,7 +17127,6 @@ ${GUEST_UI_LOOK_CSS}`;
   var wcParsed = /* @__PURE__ */ new Map();
   var wcErrors = /* @__PURE__ */ new Map();
   var wcTreeCollapsed = /* @__PURE__ */ new Map();
-  var wcTreeAllCollapsed = false;
   var wcTreeDirKeys = [];
   var wcDiffLoading = false;
   function relTo(p, base2) {
@@ -18003,15 +18002,16 @@ ${GUEST_UI_LOOK_CSS}`;
   }
   function filePathsText(files) {
     const base2 = dir ? dir.replace(/[\\/]+$/, "").toLowerCase() + "\\" : "";
-    const out = /* @__PURE__ */ new Set();
+    const out = /* @__PURE__ */ new Map();
     for (const f of files) {
-      if (!f) continue;
+      if (!f || f.includes("$") || /[*?]/.test(f)) continue;
       const abs = resolvePath(f, dir) || f;
       const norm = abs.replace(/\//g, "\\");
-      if (base2 && norm.toLowerCase().startsWith(base2)) out.add(norm.slice(base2.length).replace(/\\/g, "/"));
-      else out.add(abs);
+      const lk = norm.toLowerCase();
+      if (base2 && norm.toLowerCase().startsWith(base2)) out.set(lk, norm.slice(base2.length).replace(/\\/g, "/"));
+      else out.set(lk, abs);
     }
-    return Array.from(out).join("\n");
+    return Array.from(out.values()).join("\n");
   }
   function copyChipEl(getText, title) {
     return h("span", { class: "svc-copychip", title, onClick: (ev) => {
@@ -18025,24 +18025,27 @@ ${GUEST_UI_LOOK_CSS}`;
   }
   function copyEditsListPaths(style) {
     const edits = editsEntries ?? [];
+    if (!edits.length) return;
     const base2 = dir ? dir.replace(/[\\/]+$/, "").toLowerCase() + "\\" : "";
-    const out = /* @__PURE__ */ new Set();
+    const out = /* @__PURE__ */ new Map();
     for (const e of edits) {
       if (!editMatchesFilters(e) || e.deleted) continue;
       const files = Array.isArray(e.files) ? e.files.map(String) : [];
       for (const f of files) {
-        if (f.includes("$")) continue;
+        if (f.includes("$") || /[*?]/.test(f)) continue;
         const abs = resolvePath(f, dir) || f;
         const norm = abs.replace(/\//g, "\\");
         if (!(base2 && norm.toLowerCase().startsWith(base2))) continue;
-        out.add(style === "rel" ? norm.slice(base2.length).replace(/\\/g, "/") : norm);
+        const lk = norm.toLowerCase();
+        if (style === "rel") out.set(lk, norm.slice(base2.length).replace(/\\/g, "/"));
+        else out.set(lk, norm);
       }
     }
     if (out.size === 0) {
       void host.toast({ kind: "error", message: "\u5F53\u524D\u6E05\u5355\u6CA1\u6709\u53EF\u590D\u5236\u7684\u5DE5\u7A0B\u5185\u6587\u4EF6\u8DEF\u5F84" });
       return;
     }
-    void copyTextToClipboard(Array.from(out).join("\n")).then((ok) => {
+    void copyTextToClipboard(Array.from(out.values()).join("\n")).then((ok) => {
       void host.toast({ kind: ok ? "success" : "error", message: ok ? `\u5DF2\u590D\u5236 ${out.size} \u6761\u5DE5\u7A0B\u5185\u6587\u4EF6\u8DEF\u5F84` : "\u590D\u5236\u5931\u8D25\uFF08\u526A\u8D34\u677F\u4E0D\u53EF\u7528\uFF09" });
     });
   }
@@ -18223,7 +18226,7 @@ ${GUEST_UI_LOOK_CSS}`;
             { class: "svc-card-meta" },
             h("span", { class: "svc-act svc-act-" + act.cls }, act.letter),
             h("span", { class: "svc-card-path", title: key }, sp.name),
-            copyChipEl(() => filePathsText([key]), "\u590D\u5236\u6B64\u6587\u4EF6\u7684\u8DEF\u5F84\uFF08\u5DE5\u7A0B\u5185\u76F8\u5BF9 / \u5DE5\u7A0B\u5916\u7EDD\u5BF9\uFF09"),
+            key.startsWith("(") ? null : copyChipEl(() => filePathsText([key]), "\u590D\u5236\u6B64\u6587\u4EF6\u7684\u8DEF\u5F84\uFF08\u5DE5\u7A0B\u5185\u76F8\u5BF9 / \u5DE5\u7A0B\u5916\u7EDD\u5BF9\uFF09"),
             agents.length ? h("span", { class: "svc-childtag", title: "\u5B50\u4F1A\u8BDD\u53C2\u4E0E\uFF1A" + agents.join("\u3001") }, agents.join("\u3001")) : null,
             h("span", { class: "svc-pos" }, idxs.length + " \u8F6E"),
             added || deleted ? statSpan(added, deleted) : null,
@@ -18730,8 +18733,6 @@ ${GUEST_UI_LOOK_CSS}`;
     wcParsed.clear();
     wcErrors.clear();
     wcDiffLoading = false;
-    wcTreeAllCollapsed = false;
-    wcTreeDirKeys = [];
   }
   function invalidateWcFullFileCaches() {
     for (const en of wcEntries ?? []) {
@@ -18893,13 +18894,13 @@ ${GUEST_UI_LOOK_CSS}`;
       }) }
     ]);
     if (wcGroupBy === "tree" && !wcFilter.trim()) {
-      bar.appendChild(h("button", { class: "svc-btn svc-chiptgl", type: "button", title: wcTreeAllCollapsed ? "\u5C55\u5F00\u5168\u90E8\u76EE\u5F55" : "\u6298\u53E0\u5168\u90E8\u76EE\u5F55", onClick: () => {
-        wcTreeAllCollapsed = !wcTreeAllCollapsed;
-        if (wcTreeAllCollapsed) {
-          for (const k of wcTreeDirKeys) wcTreeCollapsed.set(k, true);
-        } else wcTreeCollapsed.clear();
+      refreshWcTreeDirKeys();
+      const allCollapsed = wcTreeDirKeys.length > 0 && wcTreeDirKeys.every((k) => wcTreeCollapsed.get(k) === true);
+      bar.appendChild(h("button", { class: "svc-btn svc-chiptgl", type: "button", title: allCollapsed ? "\u5C55\u5F00\u5168\u90E8\u76EE\u5F55" : "\u6298\u53E0\u5168\u90E8\u76EE\u5F55", onClick: () => {
+        if (allCollapsed) wcTreeCollapsed.clear();
+        else for (const k of wcTreeDirKeys) wcTreeCollapsed.set(k, true);
         paintWcLeft();
-      } }, wcTreeAllCollapsed ? "\u5C55\u5F00\u5168\u90E8" : "\u6298\u53E0\u5168\u90E8"));
+      } }, allCollapsed ? "\u5C55\u5F00\u5168\u90E8" : "\u6298\u53E0\u5168\u90E8"));
     }
     const presentKinds = new Set(wcEntries.map((en) => normWcKind(en.item)));
     const filterItems = [
@@ -18934,6 +18935,50 @@ ${GUEST_UI_LOOK_CSS}`;
     seg(bar, filterItems);
     head.appendChild(bar);
     paintWcBody();
+  }
+  function refreshWcTreeDirKeys() {
+    wcTreeDirKeys = [];
+    if (!wcEntries || !wcDir) return;
+    const rootNode = { name: "", fullPath: "", dirs: /* @__PURE__ */ new Map(), files: [], count: 0 };
+    for (const en of wcEntries) {
+      const rel = relTo(en.path, wcDir).replace(/\\/g, "/").replace(/^\/+/, "");
+      const parts = rel.split("/").filter(Boolean);
+      const fileName = parts.pop() || rel;
+      let cur = rootNode;
+      let acc = "";
+      for (const segName of parts) {
+        acc = acc ? `${acc}/${segName}` : segName;
+        let next = cur.dirs.get(segName);
+        if (!next) {
+          next = { name: segName, fullPath: acc, dirs: /* @__PURE__ */ new Map(), files: [], count: 0 };
+          cur.dirs.set(segName, next);
+        }
+        cur = next;
+      }
+      cur.files.push({ en, name: fileName, kind: normWcKind(en.item) });
+    }
+    const compact = (node, isRoot) => {
+      if (!isRoot) {
+        while (node.files.length === 0 && node.dirs.size === 1) {
+          const only = node.dirs.values().next().value;
+          node.name = `${node.name}/${only.name}`;
+          node.fullPath = only.fullPath;
+          node.dirs = only.dirs;
+          node.files = only.files;
+        }
+      }
+      for (const child of node.dirs.values()) compact(child, false);
+    };
+    compact(rootNode, true);
+    const collect = (node, isRoot) => {
+      if (!isRoot) wcTreeDirKeys.push(node.fullPath);
+      for (const child of node.dirs.values()) collect(child, false);
+    };
+    collect(rootNode, true);
+    const live = new Set(wcTreeDirKeys);
+    for (const k of Array.from(wcTreeCollapsed.keys())) {
+      if (!live.has(k)) wcTreeCollapsed.delete(k);
+    }
   }
   function renderWcTree(body, shown, forceExpand) {
     const rootNode = { name: "", fullPath: "", dirs: /* @__PURE__ */ new Map(), files: [], count: 0 };
@@ -18970,16 +19015,6 @@ ${GUEST_UI_LOOK_CSS}`;
       return total;
     };
     compactAndCount(rootNode, true);
-    wcTreeDirKeys = [];
-    const collectKeys = (node, isRoot) => {
-      if (!isRoot) wcTreeDirKeys.push(node.fullPath);
-      for (const child of node.dirs.values()) collectKeys(child, false);
-    };
-    collectKeys(rootNode, true);
-    const liveKeys = new Set(wcTreeDirKeys);
-    for (const k of Array.from(wcTreeCollapsed.keys())) {
-      if (!liveKeys.has(k)) wcTreeCollapsed.delete(k);
-    }
     const renderFileRow = (item, depth) => {
       const b = statusBadge(item.kind);
       const k = wcEntries.indexOf(item.en);

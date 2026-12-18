@@ -997,8 +997,7 @@ let wcActiveFile = 0;
 const wcParsed = new Map<string, File[]>();
 const wcErrors = new Map<string, string>();
 const wcTreeCollapsed = new Map<string, boolean>();
-let wcTreeAllCollapsed = false; // 目录树“折叠全部/展开全部”按钮的两态（单目录手动折叠仍各自记忆）
-let wcTreeDirKeys: string[] = []; // 最近一次目录树渲染出的目录键（供折叠/展开全部批量操作）
+let wcTreeDirKeys: string[] = []; // 全树目录键（由未筛选的 wcEntries 建树收集，refreshWcTreeDirKeys 维护）
 let wcDiffLoading = false;
 
 function relTo(p: string, base: string | null): string {
@@ -1776,18 +1775,20 @@ function editFileKey(e: AnyRecord): string {
 }
 
 // ---------- 路径复制（AI 每次改动页签，2026-12-15） ----------
-// 单文件路径文本：工程内取相对路径（正斜杠），工程外/无法解析取原路径；多文件换行分隔去重
+// 单文件路径文本：工程内取相对路径（正斜杠），工程外取原路径；Map 去重（小写键防大小写形态重复，保留首现形态），换行分隔。
+// 跳过 $ 占位（删除捕获抽出的未解析环境变量路径，如 $TEMP/opencode/x）与含 glob 通配的 rm 参数残留
 function filePathsText(files: string[]): string {
   const base = dir ? dir.replace(/[\\/]+$/, "").toLowerCase() + "\\" : "";
-  const out = new Set<string>();
+  const out = new Map<string, string>();
   for (const f of files) {
-    if (!f) continue;
+    if (!f || f.includes("$") || /[*?]/.test(f)) continue;
     const abs = resolvePath(f, dir) || f;
     const norm = abs.replace(/\//g, "\\");
-    if (base && norm.toLowerCase().startsWith(base)) out.add(norm.slice(base.length).replace(/\\/g, "/"));
-    else out.add(abs);
+    const lk = norm.toLowerCase();
+    if (base && norm.toLowerCase().startsWith(base)) out.set(lk, norm.slice(base.length).replace(/\\/g, "/"));
+    else out.set(lk, abs);
   }
-  return Array.from(out).join("\n");
+  return Array.from(out.values()).join("\n");
 }
 // 条目级复制 chip：span 承载（卡片本身是 button，避免 button 嵌套 button 的解析/焦点怪癖），
 // stopPropagation 防止触发卡片打开 diff；文本为空时点击无操作
@@ -1806,24 +1807,27 @@ function copyChipEl(getText: () => string, title: string): HTMLElement {
 // 输出目标是 svn targets / 提交清单，混入临时与不存在路径只会添乱
 function copyEditsListPaths(style: "rel" | "abs") {
   const edits = editsEntries ?? [];
+  if (!edits.length) return;
   const base = dir ? dir.replace(/[\\/]+$/, "").toLowerCase() + "\\" : "";
-  const out = new Set<string>();
+  const out = new Map<string, string>();
   for (const e of edits) {
     if (!editMatchesFilters(e) || e.deleted) continue;
     const files = Array.isArray(e.files) ? e.files.map(String) : [];
     for (const f of files) {
-      if (f.includes("$")) continue; // 删除捕获抽出的未解析环境变量占位（如 $TEMP/opencode/x）
+      if (f.includes("$") || /[*?]/.test(f)) continue; // 删除捕获抽出的未解析环境变量占位 / rm glob 残留
       const abs = resolvePath(f, dir) || f;
       const norm = abs.replace(/\//g, "\\");
       if (!(base && norm.toLowerCase().startsWith(base))) continue; // 仅工程内文件
-      out.add(style === "rel" ? norm.slice(base.length).replace(/\\/g, "/") : norm);
+      const lk = norm.toLowerCase();
+      if (style === "rel") out.set(lk, norm.slice(base.length).replace(/\\/g, "/"));
+      else out.set(lk, norm);
     }
   }
   if (out.size === 0) {
     void host.toast({ kind: "error", message: "当前清单没有可复制的工程内文件路径" });
     return;
   }
-  void copyTextToClipboard(Array.from(out).join("\n")).then((ok) => {
+  void copyTextToClipboard(Array.from(out.values()).join("\n")).then((ok) => {
     void host.toast({ kind: ok ? "success" : "error", message: ok ? `已复制 ${out.size} 条工程内文件路径` : "复制失败（剪贴板不可用）" });
   });
 }
@@ -1925,7 +1929,7 @@ function paintEditsBody() {
         h("div", { class: "svc-card-meta" },
           h("span", { class: "svc-act svc-act-" + act.cls }, act.letter),
           h("span", { class: "svc-card-path", title: key }, sp.name),
-          copyChipEl(() => filePathsText([key]), "复制此文件的路径（工程内相对 / 工程外绝对）"),
+          key.startsWith("(") ? null : copyChipEl(() => filePathsText([key]), "复制此文件的路径（工程内相对 / 工程外绝对）"),
           agents.length ? h("span", { class: "svc-childtag", title: "子会话参与：" + agents.join("、") }, agents.join("、")) : null,
           h("span", { class: "svc-pos" }, idxs.length + " 轮"),
           (added || deleted) ? statSpan(added, deleted) : null,
@@ -2317,7 +2321,7 @@ function paintEditsFileRight() {
 }
 
 // ---------- wc view ----------
-function resetWcData() { wcState = "idle"; wcEntries = null; wcError = null; wcSelected = null; wcDiffPending = null; wcScanSeq++; wcDiffSeq++; wcParsed.clear(); wcErrors.clear(); wcDiffLoading = false; wcTreeAllCollapsed = false; wcTreeDirKeys = []; }
+function resetWcData() { wcState = "idle"; wcEntries = null; wcError = null; wcSelected = null; wcDiffPending = null; wcScanSeq++; wcDiffSeq++; wcParsed.clear(); wcErrors.clear(); wcDiffLoading = false; }
 
 // 会话改动模式：只扫描本会话（含子代理）改过且位于工程内的文件——
 // 目标清单来自 journal，svn status --targets 定点查询，免全树扫描。
@@ -2457,14 +2461,16 @@ function paintWcLeft() {
     { label: "按目录", on: wcGroupBy === "dir", onClick: () => refilter(() => { wcGroupBy = "dir"; }) },
     { label: "目录树", on: wcGroupBy === "tree", onClick: () => refilter(() => { wcGroupBy = "tree"; }) },
   ]);
-  // 目录树专用：折叠/展开全部一键切换（两态；单目录手动折叠仍各自记忆，搜索态强制全展时隐藏）
+  // 目录树专用：折叠/展开全部一键切换（两态；单目录手动折叠仍各自记忆，搜索态强制全展时隐藏）。
+  // 标签实时计算（不维护展开/折叠标志）：全树键都有折叠记忆才显示「展开全部」，否则「折叠全部」（七审 RISK-2）
   if (wcGroupBy === "tree" && !wcFilter.trim()) {
-    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl", type: "button", title: wcTreeAllCollapsed ? "展开全部目录" : "折叠全部目录", onClick: () => {
-      wcTreeAllCollapsed = !wcTreeAllCollapsed;
-      if (wcTreeAllCollapsed) { for (const k of wcTreeDirKeys) wcTreeCollapsed.set(k, true); }
-      else wcTreeCollapsed.clear(); // 展开全部 = 清空折叠记忆（默认即全展开，深层键不依赖清单完整性）
+    refreshWcTreeDirKeys();
+    const allCollapsed = wcTreeDirKeys.length > 0 && wcTreeDirKeys.every((k) => wcTreeCollapsed.get(k) === true);
+    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl", type: "button", title: allCollapsed ? "展开全部目录" : "折叠全部目录", onClick: () => {
+      if (allCollapsed) wcTreeCollapsed.clear(); // 展开全部 = 清空折叠记忆（默认即全展开）
+      else for (const k of wcTreeDirKeys) wcTreeCollapsed.set(k, true);
       paintWcLeft();
-    } }, wcTreeAllCollapsed ? "展开全部" : "折叠全部"));
+    } }, allCollapsed ? "展开全部" : "折叠全部"));
   }
   const presentKinds = new Set(wcEntries.map((en) => normWcKind(en.item)));
   const filterItems: Array<{ label: string; on: boolean; onClick: () => void }> = [
@@ -2496,6 +2502,51 @@ type WcTreeNode = {
 };
 
 // 构造紧凑目录树：单链空目录自动压缩为一行（如 src/main/java），贴合 IDEA / TortoiseSVN 变更树习惯
+// 目录键全量收集：由**未筛选**的 wcEntries 建树（与折叠状态无关）——折叠全部/展开全部/按钮标签都以全树为准；
+// 顺带清理筛选或单链合并后已不存在的死键（筛选树只是全树子集，不能拿它当“全量”清理，七审 BUG-1）
+// 建树与 renderWcTree 同口径（含单链压缩：仅当目录下无文件且只有一个子目录时并入子目录）
+function refreshWcTreeDirKeys() {
+  wcTreeDirKeys = [];
+  if (!wcEntries || !wcDir) return;
+  const rootNode: WcTreeNode = { name: "", fullPath: "", dirs: new Map(), files: [], count: 0 };
+  for (const en of wcEntries) {
+    const rel = relTo(en.path, wcDir).replace(/\\/g, "/").replace(/^\/+/, "");
+    const parts = rel.split("/").filter(Boolean);
+    const fileName = parts.pop() || rel;
+    let cur = rootNode;
+    let acc = "";
+    for (const segName of parts) {
+      acc = acc ? `${acc}/${segName}` : segName;
+      let next = cur.dirs.get(segName);
+      if (!next) { next = { name: segName, fullPath: acc, dirs: new Map(), files: [], count: 0 }; cur.dirs.set(segName, next); }
+      cur = next;
+    }
+    cur.files.push({ en, name: fileName, kind: normWcKind(en.item) }); // 占位：压缩条件依赖“有无文件”
+  }
+  const compact = (node: WcTreeNode, isRoot: boolean) => {
+    if (!isRoot) {
+      while (node.files.length === 0 && node.dirs.size === 1) {
+        const only = node.dirs.values().next().value as WcTreeNode;
+        node.name = `${node.name}/${only.name}`;
+        node.fullPath = only.fullPath;
+        node.dirs = only.dirs;
+        node.files = only.files;
+      }
+    }
+    for (const child of node.dirs.values()) compact(child, false);
+  };
+  compact(rootNode, true);
+  const collect = (node: WcTreeNode, isRoot: boolean) => {
+    if (!isRoot) wcTreeDirKeys.push(node.fullPath);
+    for (const child of node.dirs.values()) collect(child, false);
+  };
+  collect(rootNode, true);
+  const live = new Set(wcTreeDirKeys);
+  for (const k of Array.from(wcTreeCollapsed.keys())) {
+    if (!live.has(k)) wcTreeCollapsed.delete(k);
+  }
+}
+
 function renderWcTree(body: HTMLElement, shown: Array<{ path: string; item: string }>, forceExpand: boolean) {
   const rootNode: WcTreeNode = { name: "", fullPath: "", dirs: new Map(), files: [], count: 0 };
   for (const en of shown) {
@@ -2529,19 +2580,7 @@ function renderWcTree(body: HTMLElement, shown: Array<{ path: string; item: stri
     return total;
   };
   compactAndCount(rootNode, true);
-
-  // 目录键全量收集（建树后递归，与折叠状态无关）——折叠全部/展开全部批量操作用；
-  // 顺带清理已不存在（单链合并后消失）的旧折叠记忆，防 map 积累死键
-  wcTreeDirKeys = [];
-  const collectKeys = (node: WcTreeNode, isRoot: boolean) => {
-    if (!isRoot) wcTreeDirKeys.push(node.fullPath);
-    for (const child of node.dirs.values()) collectKeys(child, false);
-  };
-  collectKeys(rootNode, true);
-  const liveKeys = new Set(wcTreeDirKeys);
-  for (const k of Array.from(wcTreeCollapsed.keys())) {
-    if (!liveKeys.has(k)) wcTreeCollapsed.delete(k);
-  }
+  // 注：目录键收集已移至 refreshWcTreeDirKeys（由未筛选的 wcEntries 全量建树，供折叠/展开全部与按钮标签使用）
 
   const renderFileRow = (item: { en: { path: string; item: string }; name: string; kind: string }, depth: number) => {
     const b = statusBadge(item.kind);

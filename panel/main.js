@@ -19019,7 +19019,6 @@ ${GUEST_UI_LOOK_CSS}`;
       const sortedFiles = [...node.files].sort((a, b) => a.name.localeCompare(b.name, void 0, { sensitivity: "base" }));
       for (const f of sortedFiles) renderFileRow(f, depth);
     };
-    wcTreeDirKeys = [];
     walk(rootNode, 0);
   }
   function paintWcBody() {

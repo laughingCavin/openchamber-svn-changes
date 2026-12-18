@@ -2571,7 +2571,6 @@ function renderWcTree(body: HTMLElement, shown: Array<{ path: string; item: stri
     const sortedFiles = [...node.files].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
     for (const f of sortedFiles) renderFileRow(f, depth);
   };
-  wcTreeDirKeys = [];
   walk(rootNode, 0);
 }
 

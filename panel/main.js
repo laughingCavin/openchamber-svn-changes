@@ -18895,7 +18895,9 @@ ${GUEST_UI_LOOK_CSS}`;
     if (wcGroupBy === "tree" && !wcFilter.trim()) {
       bar.appendChild(h("button", { class: "svc-btn svc-chiptgl", type: "button", title: wcTreeAllCollapsed ? "\u5C55\u5F00\u5168\u90E8\u76EE\u5F55" : "\u6298\u53E0\u5168\u90E8\u76EE\u5F55", onClick: () => {
         wcTreeAllCollapsed = !wcTreeAllCollapsed;
-        for (const k of wcTreeDirKeys) wcTreeCollapsed.set(k, wcTreeAllCollapsed);
+        if (wcTreeAllCollapsed) {
+          for (const k of wcTreeDirKeys) wcTreeCollapsed.set(k, true);
+        } else wcTreeCollapsed.clear();
         paintWcLeft();
       } }, wcTreeAllCollapsed ? "\u5C55\u5F00\u5168\u90E8" : "\u6298\u53E0\u5168\u90E8"));
     }
@@ -18968,6 +18970,16 @@ ${GUEST_UI_LOOK_CSS}`;
       return total;
     };
     compactAndCount(rootNode, true);
+    wcTreeDirKeys = [];
+    const collectKeys = (node, isRoot) => {
+      if (!isRoot) wcTreeDirKeys.push(node.fullPath);
+      for (const child of node.dirs.values()) collectKeys(child, false);
+    };
+    collectKeys(rootNode, true);
+    const liveKeys = new Set(wcTreeDirKeys);
+    for (const k of Array.from(wcTreeCollapsed.keys())) {
+      if (!liveKeys.has(k)) wcTreeCollapsed.delete(k);
+    }
     const renderFileRow = (item, depth) => {
       const b = statusBadge(item.kind);
       const k = wcEntries.indexOf(item.en);
@@ -18989,7 +19001,6 @@ ${GUEST_UI_LOOK_CSS}`;
       const sortedDirs = Array.from(node.dirs.values()).sort((a, b) => a.name.localeCompare(b.name, void 0, { sensitivity: "base" }));
       for (const d of sortedDirs) {
         const collapsed = forceExpand ? false : wcTreeCollapsed.get(d.fullPath) ?? false;
-        wcTreeDirKeys.push(d.fullPath);
         const pad = 6 + depth * 14;
         body.appendChild(h(
           "button",

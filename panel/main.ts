@@ -2459,7 +2459,12 @@ function paintWcLeft() {
   ]);
   // 目录树专用：折叠/展开全部一键切换（两态；单目录手动折叠仍各自记忆，搜索态强制全展时隐藏）
   if (wcGroupBy === "tree" && !wcFilter.trim()) {
-    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl", type: "button", title: wcTreeAllCollapsed ? "展开全部目录" : "折叠全部目录", onClick: () => { wcTreeAllCollapsed = !wcTreeAllCollapsed; for (const k of wcTreeDirKeys) wcTreeCollapsed.set(k, wcTreeAllCollapsed); paintWcLeft(); } }, wcTreeAllCollapsed ? "展开全部" : "折叠全部"));
+    bar.appendChild(h("button", { class: "svc-btn svc-chiptgl", type: "button", title: wcTreeAllCollapsed ? "展开全部目录" : "折叠全部目录", onClick: () => {
+      wcTreeAllCollapsed = !wcTreeAllCollapsed;
+      if (wcTreeAllCollapsed) { for (const k of wcTreeDirKeys) wcTreeCollapsed.set(k, true); }
+      else wcTreeCollapsed.clear(); // 展开全部 = 清空折叠记忆（默认即全展开，深层键不依赖清单完整性）
+      paintWcLeft();
+    } }, wcTreeAllCollapsed ? "展开全部" : "折叠全部"));
   }
   const presentKinds = new Set(wcEntries.map((en) => normWcKind(en.item)));
   const filterItems: Array<{ label: string; on: boolean; onClick: () => void }> = [
@@ -2525,6 +2530,19 @@ function renderWcTree(body: HTMLElement, shown: Array<{ path: string; item: stri
   };
   compactAndCount(rootNode, true);
 
+  // 目录键全量收集（建树后递归，与折叠状态无关）——折叠全部/展开全部批量操作用；
+  // 顺带清理已不存在（单链合并后消失）的旧折叠记忆，防 map 积累死键
+  wcTreeDirKeys = [];
+  const collectKeys = (node: WcTreeNode, isRoot: boolean) => {
+    if (!isRoot) wcTreeDirKeys.push(node.fullPath);
+    for (const child of node.dirs.values()) collectKeys(child, false);
+  };
+  collectKeys(rootNode, true);
+  const liveKeys = new Set(wcTreeDirKeys);
+  for (const k of Array.from(wcTreeCollapsed.keys())) {
+    if (!liveKeys.has(k)) wcTreeCollapsed.delete(k);
+  }
+
   const renderFileRow = (item: { en: { path: string; item: string }; name: string; kind: string }, depth: number) => {
     const b = statusBadge(item.kind);
     const k = wcEntries!.indexOf(item.en);
@@ -2542,7 +2560,6 @@ function renderWcTree(body: HTMLElement, shown: Array<{ path: string; item: stri
     for (const d of sortedDirs) {
       // 默认全部展开（2026-12-15 用户定案）；手动折叠记忆优先，搜索态强制全展
       const collapsed = forceExpand ? false : (wcTreeCollapsed.get(d.fullPath) ?? false);
-      wcTreeDirKeys.push(d.fullPath);
       const pad = 6 + depth * 14;
       body.appendChild(h("button", { class: "svc-tree-dir", type: "button", style: `padding-left:${pad}px`, title: `${d.fullPath}（${d.count} 个文件）`, onClick: () => { if (forceExpand) return; wcTreeCollapsed.set(d.fullPath, !collapsed); paintWcBody(); } },
         h("span", { class: "svc-chev" + (collapsed ? " svc-chev-off" : "") }, "▾"),
